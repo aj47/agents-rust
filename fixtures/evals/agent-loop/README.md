@@ -12,7 +12,7 @@ Rules:
   - `deterministic_fake_provider`
   - `deterministic_plan_json_provider`
   - `deterministic_retry_fallback_provider`
-  - `deterministic_mcp_layering_provider`
+  - `deterministic_mcp_live_process_provider`
 - keep deterministic tool adapters limited to:
   - `workspace_patch_analyzer`
   - `agents_layering_reporter`

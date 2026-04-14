@@ -12,11 +12,17 @@ pub const BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER: &str =
     "deterministic_retry_fallback_provider";
 pub const BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER: &str =
     "deterministic_tool_reasoning_json_provider";
-pub const BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER: &str = "deterministic_mcp_layering_provider";
+pub const BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER: &str =
+    "deterministic_mcp_live_process_provider";
 pub const TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER: &str = "workspace_patch_analyzer";
 pub const TOOL_ADAPTER_AGENTS_LAYERING_REPORTER: &str = "agents_layering_reporter";
 const BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER: &str =
     "deterministic_transient_primary_provider";
+const MCP_TOOL_ENV_ADAPTER_ID: &str = "DOTAGENTS_MCP_TOOL_ADAPTER_ID";
+const MCP_TOOL_ENV_PROMPT: &str = "DOTAGENTS_MCP_TOOL_PROMPT";
+const DETERMINISTIC_PROCESS_LAYERING_COMMAND: &str = r#"cat <<'JSON'
+{"winning_agent_id":"workspace-agent","selected_skills":["planning","tooling","delivery"],"overridden_keys":["model","instructions","skills"],"analysis_scope":"deterministic live process mcp layering report","transport":"process_stdio"}
+JSON"#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct EvalManifest {
@@ -137,6 +143,86 @@ impl McpToolClient for DeterministicFakeMcpToolClient {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessMcpToolCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl ProcessMcpToolCommand {
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessMcpToolClient {
+    commands: HashMap<String, ProcessMcpToolCommand>,
+}
+
+impl ProcessMcpToolClient {
+    pub fn new(commands: HashMap<String, ProcessMcpToolCommand>) -> Self {
+        Self { commands }
+    }
+
+    pub fn with_deterministic_layering_defaults() -> Self {
+        let mut commands = HashMap::new();
+        commands.insert(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string(),
+            ProcessMcpToolCommand::new(
+                "sh",
+                vec![
+                    "-c".to_string(),
+                    DETERMINISTIC_PROCESS_LAYERING_COMMAND.to_string(),
+                ],
+            ),
+        );
+        Self::new(commands)
+    }
+}
+
+impl McpToolClient for ProcessMcpToolClient {
+    fn call_tool(&self, adapter_id: &str, prompt: &str) -> Result<Value> {
+        let command = self
+            .commands
+            .get(adapter_id)
+            .ok_or_else(|| anyhow!("process mcp client does not provide tool `{adapter_id}`"))?;
+
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .env(MCP_TOOL_ENV_ADAPTER_ID, adapter_id)
+            .env(MCP_TOOL_ENV_PROMPT, prompt)
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to launch process mcp tool `{adapter_id}` using `{}`",
+                    command.program
+                )
+            })?;
+
+        ensure!(
+            output.status.success(),
+            "process mcp tool `{adapter_id}` failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+
+        let stdout = String::from_utf8(output.stdout)
+            .with_context(|| format!("process mcp tool `{adapter_id}` returned non-utf8 stdout"))?;
+        let payload: Value = serde_json::from_str(stdout.trim())
+            .with_context(|| format!("process mcp tool `{adapter_id}` returned invalid json"))?;
+        ensure!(
+            payload.is_object(),
+            "process mcp tool `{adapter_id}` must return a JSON object"
+        );
+
+        Ok(payload)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolAdapterInvocation {
     pub adapter_id: String,
@@ -163,6 +249,20 @@ impl ToolAdapterRegistry {
                 Arc::clone(&client),
             )),
         );
+        registry.register(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+            Arc::new(McpBoundToolAdapter::new(
+                TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+                client,
+            )),
+        );
+        registry
+    }
+
+    pub fn with_deterministic_live_mcp_defaults() -> Self {
+        let mut registry = Self::new();
+        let client: Arc<dyn McpToolClient> =
+            Arc::new(ProcessMcpToolClient::with_deterministic_layering_defaults());
         registry.register(
             TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
             Arc::new(McpBoundToolAdapter::new(
@@ -434,15 +534,15 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
                     &tool_registry,
                 )
             }
-            Some(BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER) => {
+            Some(BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER) => {
                 let policy = RetryPolicy { max_attempts: 2 };
-                let tool_registry = ToolAdapterRegistry::with_deterministic_defaults();
+                let tool_registry = ToolAdapterRegistry::with_deterministic_live_mcp_defaults();
                 execute_with_retry_fallback_and_tool_adapters(
                     RetryFallbackWithToolAdaptersRequest {
                         prompt: &case.prompt,
                         primary_backend: BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER,
                         primary_provider: &DeterministicAlwaysFailProvider,
-                        fallback_backend: BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER,
+                        fallback_backend: BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER,
                         fallback_provider: &DeterministicAgentsLayeringJsonProvider,
                         retry_policy: &policy,
                         required_tool_adapters: &case.tool_adapters,
@@ -576,7 +676,7 @@ mod tests {
             .expect("medium_agents_layering case should exist");
         assert_eq!(
             layering_case.backend.as_deref(),
-            Some(BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER)
+            Some(BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER)
         );
         assert_eq!(
             layering_case.tool_adapters,
@@ -879,6 +979,134 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_fake_mcp_client_supports_layering_reporter() {
+        let client = DeterministicFakeMcpToolClient;
+        let output = client
+            .call_tool(
+                TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+                "inspect layered config",
+            )
+            .expect("layering reporter tool should be available");
+        assert_eq!(
+            output["winning_agent_id"],
+            Value::String("workspace-agent".to_string())
+        );
+        assert!(output["analysis_scope"]
+            .as_str()
+            .expect("analysis_scope should be string")
+            .contains("inspect layered config"));
+    }
+
+    #[test]
+    fn process_mcp_tool_client_executes_registered_command() {
+        let client = ProcessMcpToolClient::with_deterministic_layering_defaults();
+        let output = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect("registered process mcp command should return output");
+        assert_eq!(
+            output["transport"],
+            Value::String("process_stdio".to_string())
+        );
+    }
+
+    #[test]
+    fn process_mcp_tool_client_rejects_unknown_tool_id() {
+        let client = ProcessMcpToolClient::with_deterministic_layering_defaults();
+        let error = client
+            .call_tool("missing_tool", "inspect workspace")
+            .expect_err("missing process mcp tool should fail");
+        assert!(error
+            .to_string()
+            .contains("process mcp client does not provide tool `missing_tool`"));
+    }
+
+    #[test]
+    fn process_mcp_tool_client_surfaces_launch_failure() {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            "failing_tool".to_string(),
+            ProcessMcpToolCommand::new("dotagents-command-that-does-not-exist", Vec::new()),
+        );
+        let client = ProcessMcpToolClient::new(commands);
+        let error = client
+            .call_tool("failing_tool", "inspect workspace")
+            .expect_err("missing command binary should fail");
+        assert!(error
+            .to_string()
+            .contains("failed to launch process mcp tool `failing_tool`"));
+    }
+
+    #[test]
+    fn process_mcp_tool_client_surfaces_non_success_exit() {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            "failing_tool".to_string(),
+            ProcessMcpToolCommand::new(
+                "sh",
+                vec![
+                    "-c".to_string(),
+                    "echo deterministic process failure 1>&2; exit 7".to_string(),
+                ],
+            ),
+        );
+        let client = ProcessMcpToolClient::new(commands);
+        let error = client
+            .call_tool("failing_tool", "inspect workspace")
+            .expect_err("non-zero process exit should fail");
+        let message = error.to_string();
+        assert!(message.contains("process mcp tool `failing_tool` failed with status"));
+        assert!(message.contains("deterministic process failure"));
+    }
+
+    #[test]
+    fn process_mcp_tool_client_rejects_invalid_json_output() {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            "invalid_json_tool".to_string(),
+            ProcessMcpToolCommand::new("sh", vec!["-c".to_string(), "echo not-json".to_string()]),
+        );
+        let client = ProcessMcpToolClient::new(commands);
+        let error = client
+            .call_tool("invalid_json_tool", "inspect workspace")
+            .expect_err("invalid json output should fail");
+        assert!(error
+            .to_string()
+            .contains("process mcp tool `invalid_json_tool` returned invalid json"));
+    }
+
+    #[test]
+    fn process_mcp_tool_client_rejects_non_utf8_stdout() {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            "non_utf8_tool".to_string(),
+            ProcessMcpToolCommand::new("sh", vec!["-c".to_string(), "printf '\\377'".to_string()]),
+        );
+        let client = ProcessMcpToolClient::new(commands);
+        let error = client
+            .call_tool("non_utf8_tool", "inspect workspace")
+            .expect_err("non-utf8 stdout should fail");
+        assert!(error
+            .to_string()
+            .contains("process mcp tool `non_utf8_tool` returned non-utf8 stdout"));
+    }
+
+    #[test]
+    fn process_mcp_tool_client_rejects_non_object_json_output() {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            "scalar_json_tool".to_string(),
+            ProcessMcpToolCommand::new("sh", vec!["-c".to_string(), "echo '[]'".to_string()]),
+        );
+        let client = ProcessMcpToolClient::new(commands);
+        let error = client
+            .call_tool("scalar_json_tool", "inspect workspace")
+            .expect_err("non-object json should fail");
+        assert!(error
+            .to_string()
+            .contains("process mcp tool `scalar_json_tool` must return a JSON object"));
+    }
+
+    #[test]
     fn tool_adapter_registry_surfaces_adapter_execution_failures() {
         let mut registry = ToolAdapterRegistry::new();
         registry.register("failing_adapter", Arc::new(FailingToolAdapter));
@@ -1084,7 +1312,7 @@ mod tests {
         assert!(result.fallback_used);
         assert_eq!(
             result.backend_used,
-            BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER
+            BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER
         );
         assert_eq!(result.attempts, 3);
         let output_json: Value = serde_json::from_str(&result.output)
@@ -1093,6 +1321,10 @@ mod tests {
         assert!(output_json.get("selected_skills").is_some());
         assert!(output_json.get("overridden_keys").is_some());
         assert!(output_json.get("tool_adapter_reports").is_some());
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["transport"],
+            "process_stdio"
+        );
         assert!(result.within_latency_budget(case));
     }
 }

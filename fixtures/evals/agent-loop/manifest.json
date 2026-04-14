@@ -21,7 +21,7 @@
     {
       "id": "medium_agents_layering",
       "status": "implemented",
-      "backend": "deterministic_mcp_layering_provider",
+      "backend": "deterministic_mcp_live_process_provider",
       "tool_adapters": [
         "agents_layering_reporter"
       ],

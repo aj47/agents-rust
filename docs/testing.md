@@ -33,7 +33,7 @@ The full gate runs:
 
 - Unit tests: pure state transitions, config parsing, and domain logic
 - Fixture tests: deterministic global/workspace `.agents` layering expectations under `fixtures/parity/agents-layering/`
-- Runtime eval tests: manifest-backed prompt-to-result execution checks in `dotagents-runtime`, including backend dispatch, retry/fallback paths, deterministic tool-adapter orchestration, deterministic fake MCP-bound adapter paths, and unsupported-backend failures
+- Runtime eval tests: manifest-backed prompt-to-result execution checks in `dotagents-runtime`, including backend dispatch, retry/fallback paths, deterministic tool-adapter orchestration, deterministic process-backed MCP-bound adapter paths, and unsupported-backend failures
 - Contract tests: HTTP, SSE, serialization, and provider adapter boundaries
 - Integration tests: multi-crate behavior and persistence boundaries
 - E2E tests: server plus UI or agent-loop flows with real verifiers
