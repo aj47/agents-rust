@@ -37,7 +37,7 @@ Each case should define:
 
 - `id`
 - `status`
-- `backend` (`implemented` cases require an explicit backend; current deterministic backends are `deterministic_fake_provider` and `deterministic_plan_json_provider`)
+- `backend` (`implemented` cases require an explicit backend; current deterministic backends are `deterministic_fake_provider`, `deterministic_plan_json_provider`, and `deterministic_retry_fallback_provider`)
 - `surface`
 - `size`
 - `prompt`
@@ -50,10 +50,11 @@ Implemented evals currently execute through deterministic runtime backends in `d
 
 1. `mvp_text_roundtrip` via `deterministic_fake_provider`
 2. `medium_agent_plan_execution` via `deterministic_plan_json_provider`
+3. `medium_tool_reasoning` via `deterministic_retry_fallback_provider`
 
 The next medium evals should cover:
 
 1. layered `.agents` config resolution with structured output verification
-2. tool-assisted file or config reasoning with deterministic expected output
+2. real tool-adapter retry behavior beyond deterministic fallback simulation
 
 These evals should be reusable across providers so performance comparisons stay honest.

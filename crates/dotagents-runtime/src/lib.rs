@@ -6,6 +6,12 @@ use std::time::Instant;
 
 pub const BACKEND_DETERMINISTIC_FAKE_PROVIDER: &str = "deterministic_fake_provider";
 pub const BACKEND_DETERMINISTIC_PLAN_JSON_PROVIDER: &str = "deterministic_plan_json_provider";
+pub const BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER: &str =
+    "deterministic_retry_fallback_provider";
+pub const BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER: &str =
+    "deterministic_tool_reasoning_json_provider";
+const BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER: &str =
+    "deterministic_transient_primary_provider";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct EvalManifest {
@@ -47,6 +53,9 @@ pub struct EvalCaseResult {
     pub output: String,
     pub verified: bool,
     pub latency_ms: u128,
+    pub backend_used: String,
+    pub attempts: usize,
+    pub fallback_used: bool,
 }
 
 impl EvalCaseResult {
@@ -57,6 +66,81 @@ impl EvalCaseResult {
 
 pub trait PromptProvider {
     fn complete(&self, prompt: &str) -> String;
+}
+
+pub trait FalliblePromptProvider {
+    fn complete(&self, prompt: &str) -> Result<String>;
+}
+
+impl<T: PromptProvider> FalliblePromptProvider for T {
+    fn complete(&self, prompt: &str) -> Result<String> {
+        Ok(PromptProvider::complete(self, prompt))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_attempts: usize,
+}
+
+impl RetryPolicy {
+    pub fn new(max_attempts: usize) -> Result<Self> {
+        ensure!(
+            max_attempts > 0,
+            "retry policy requires at least one attempt"
+        );
+        Ok(Self { max_attempts })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptExecutionResult {
+    pub output: String,
+    pub backend_used: String,
+    pub attempts: usize,
+    pub fallback_used: bool,
+}
+
+pub fn execute_with_retry_and_fallback(
+    prompt: &str,
+    primary_backend: &str,
+    primary_provider: &dyn FalliblePromptProvider,
+    fallback_backend: &str,
+    fallback_provider: &dyn FalliblePromptProvider,
+    retry_policy: &RetryPolicy,
+) -> Result<PromptExecutionResult> {
+    let mut last_primary_error: Option<anyhow::Error> = None;
+    for attempt in 1..=retry_policy.max_attempts {
+        match primary_provider.complete(prompt) {
+            Ok(output) => {
+                return Ok(PromptExecutionResult {
+                    output,
+                    backend_used: primary_backend.to_string(),
+                    attempts: attempt,
+                    fallback_used: false,
+                });
+            }
+            Err(error) => last_primary_error = Some(error),
+        }
+    }
+
+    match fallback_provider.complete(prompt) {
+        Ok(output) => Ok(PromptExecutionResult {
+            output,
+            backend_used: fallback_backend.to_string(),
+            attempts: retry_policy.max_attempts + 1,
+            fallback_used: true,
+        }),
+        Err(fallback_error) => {
+            let primary_error_message = last_primary_error
+                .expect("retry policy guarantees at least one primary attempt")
+                .to_string();
+            Err(anyhow!(
+                "primary backend `{primary_backend}` failed after {} attempts; last primary error: {primary_error_message}; fallback backend `{fallback_backend}` failed: {fallback_error}",
+                retry_policy.max_attempts
+            ))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,6 +170,31 @@ impl PromptProvider for DeterministicPlanJsonProvider {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DeterministicToolReasoningJsonProvider;
+
+impl PromptProvider for DeterministicToolReasoningJsonProvider {
+    fn complete(&self, prompt: &str) -> String {
+        json!({
+            "diagnosis": format!(
+                "deterministic analysis complete for prompt: {prompt}"
+            ),
+            "target_files": ["./.agents/agents.md", "./.agents/skills/tooling.md"],
+            "patch_summary": "apply stable deterministic config and tooling updates"
+        })
+        .to_string()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct DeterministicAlwaysFailProvider;
+
+impl FalliblePromptProvider for DeterministicAlwaysFailProvider {
+    fn complete(&self, _prompt: &str) -> Result<String> {
+        Err(anyhow!("deterministic primary provider failed"))
+    }
+}
+
 pub struct AgentLoopRuntime<P> {
     provider: P,
 }
@@ -99,11 +208,30 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
         self.provider.complete(prompt)
     }
 
-    fn execute_case_prompt(&self, case: &EvalCase) -> Result<String> {
+    fn execute_case_prompt(&self, case: &EvalCase) -> Result<PromptExecutionResult> {
         match case.backend.as_deref() {
-            Some(BACKEND_DETERMINISTIC_FAKE_PROVIDER) => Ok(self.execute_prompt(&case.prompt)),
-            Some(BACKEND_DETERMINISTIC_PLAN_JSON_PROVIDER) => {
-                Ok(DeterministicPlanJsonProvider.complete(&case.prompt))
+            Some(BACKEND_DETERMINISTIC_FAKE_PROVIDER) => Ok(PromptExecutionResult {
+                output: self.execute_prompt(&case.prompt),
+                backend_used: BACKEND_DETERMINISTIC_FAKE_PROVIDER.to_string(),
+                attempts: 1,
+                fallback_used: false,
+            }),
+            Some(BACKEND_DETERMINISTIC_PLAN_JSON_PROVIDER) => Ok(PromptExecutionResult {
+                output: PromptProvider::complete(&DeterministicPlanJsonProvider, &case.prompt),
+                backend_used: BACKEND_DETERMINISTIC_PLAN_JSON_PROVIDER.to_string(),
+                attempts: 1,
+                fallback_used: false,
+            }),
+            Some(BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER) => {
+                let policy = RetryPolicy { max_attempts: 2 };
+                execute_with_retry_and_fallback(
+                    &case.prompt,
+                    BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER,
+                    &DeterministicAlwaysFailProvider,
+                    BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+                    &DeterministicToolReasoningJsonProvider,
+                    &policy,
+                )
             }
             Some(backend) => Err(anyhow!(
                 "eval case `{}` backend `{backend}` is not supported",
@@ -118,13 +246,16 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
 
     pub fn run_case(&self, case: &EvalCase) -> Result<EvalCaseResult> {
         let started_at = Instant::now();
-        let output = self.execute_case_prompt(case)?;
+        let execution = self.execute_case_prompt(case)?;
 
         Ok(EvalCaseResult {
             case_id: case.id.clone(),
-            verified: verify_output(&case.verifier, &output),
-            output,
+            verified: verify_output(&case.verifier, &execution.output),
+            output: execution.output,
             latency_ms: started_at.elapsed().as_millis(),
+            backend_used: execution.backend_used,
+            attempts: execution.attempts,
+            fallback_used: execution.fallback_used,
         })
     }
 
@@ -204,7 +335,11 @@ mod tests {
 
         let medium_case = find_case_by_id(&manifest, "medium_tool_reasoning")
             .expect("medium_tool_reasoning case should exist");
-        assert_eq!(medium_case.backend, None);
+        assert_eq!(
+            medium_case.backend.as_deref(),
+            Some(BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER)
+        );
+        assert_eq!(medium_case.status, EvalCaseStatus::Implemented);
 
         let medium_plan_case = find_case_by_id(&manifest, "medium_agent_plan_execution")
             .expect("medium_agent_plan_execution case should exist");
@@ -253,6 +388,9 @@ mod tests {
         assert!(result.verified);
         assert!(result.output.contains("MVP response"));
         assert!(result.output.contains(&case.prompt));
+        assert_eq!(result.backend_used, BACKEND_DETERMINISTIC_FAKE_PROVIDER);
+        assert_eq!(result.attempts, 1);
+        assert!(!result.fallback_used);
         assert!(result.within_latency_budget(case));
     }
 
@@ -272,7 +410,7 @@ mod tests {
         let manifest = load_manifest();
         let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
         let error = runtime
-            .run_implemented_case_by_id(&manifest, "medium_tool_reasoning")
+            .run_implemented_case_by_id(&manifest, "medium_agents_layering")
             .expect_err("planned case should not execute");
 
         assert!(error.to_string().contains("is not implemented"));
@@ -290,6 +428,12 @@ mod tests {
 
         assert_eq!(result.case_id, "medium_agent_plan_execution");
         assert!(result.verified);
+        assert_eq!(
+            result.backend_used,
+            BACKEND_DETERMINISTIC_PLAN_JSON_PROVIDER
+        );
+        assert_eq!(result.attempts, 1);
+        assert!(!result.fallback_used);
         assert!(result.within_latency_budget(case));
     }
 
@@ -358,5 +502,117 @@ mod tests {
         assert!(!verify_output(&verifier, "{\"plan\":\"x\"}"));
         assert!(!verify_output(&verifier, "\"scalar\""));
         assert!(!verify_output(&verifier, "not-json"));
+    }
+
+    #[derive(Clone, Debug)]
+    struct AlwaysFailingProvider;
+
+    impl FalliblePromptProvider for AlwaysFailingProvider {
+        fn complete(&self, _prompt: &str) -> Result<String> {
+            Err(anyhow!("deterministic primary failure"))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct DeterministicFallbackProvider;
+
+    impl FalliblePromptProvider for DeterministicFallbackProvider {
+        fn complete(&self, prompt: &str) -> Result<String> {
+            Ok(format!("fallback output for `{prompt}`"))
+        }
+    }
+
+    #[test]
+    fn retry_policy_rejects_zero_attempts() {
+        let error = RetryPolicy::new(0).expect_err("zero-attempt policy should fail");
+        assert!(error
+            .to_string()
+            .contains("retry policy requires at least one attempt"));
+    }
+
+    #[test]
+    fn retry_fallback_executor_uses_fallback_after_primary_retries() {
+        let policy = RetryPolicy::new(2).expect("policy should build");
+        let result = execute_with_retry_and_fallback(
+            "summarize config drift",
+            "primary_backend",
+            &AlwaysFailingProvider,
+            "fallback_backend",
+            &DeterministicFallbackProvider,
+            &policy,
+        )
+        .expect("fallback should succeed");
+
+        assert_eq!(result.backend_used, "fallback_backend");
+        assert!(result.fallback_used);
+        assert_eq!(result.attempts, 3);
+        assert_eq!(
+            result.output,
+            "fallback output for `summarize config drift`".to_string()
+        );
+    }
+
+    #[test]
+    fn retry_fallback_executor_uses_primary_when_first_attempt_succeeds() {
+        let policy = RetryPolicy::new(3).expect("policy should build");
+        let result = execute_with_retry_and_fallback(
+            "summarize config drift",
+            "primary_backend",
+            &DeterministicFallbackProvider,
+            "fallback_backend",
+            &AlwaysFailingProvider,
+            &policy,
+        )
+        .expect("primary should succeed immediately");
+
+        assert_eq!(result.backend_used, "primary_backend");
+        assert!(!result.fallback_used);
+        assert_eq!(result.attempts, 1);
+        assert_eq!(
+            result.output,
+            "fallback output for `summarize config drift`".to_string()
+        );
+    }
+
+    #[test]
+    fn retry_fallback_executor_returns_error_when_both_providers_fail() {
+        let policy = RetryPolicy::new(2).expect("policy should build");
+        let error = execute_with_retry_and_fallback(
+            "summarize config drift",
+            "primary_backend",
+            &AlwaysFailingProvider,
+            "fallback_backend",
+            &AlwaysFailingProvider,
+            &policy,
+        )
+        .expect_err("both failing providers should return error");
+
+        let message = error.to_string();
+        assert!(message.contains("primary backend `primary_backend` failed after 2 attempts"));
+        assert!(message.contains("fallback backend `fallback_backend` failed"));
+    }
+
+    #[test]
+    fn executes_medium_tool_reasoning_case_with_retry_fallback_backend() {
+        let manifest = load_manifest();
+        let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
+        let result = runtime
+            .run_implemented_case_by_id(&manifest, "medium_tool_reasoning")
+            .expect("implemented medium_tool_reasoning should execute");
+        let case = find_case_by_id(&manifest, "medium_tool_reasoning").expect("case should exist");
+
+        assert_eq!(
+            case.backend.as_deref(),
+            Some(BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER)
+        );
+        assert_eq!(result.case_id, "medium_tool_reasoning");
+        assert!(result.verified);
+        assert!(result.fallback_used);
+        assert_eq!(
+            result.backend_used,
+            BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER
+        );
+        assert_eq!(result.attempts, 3);
+        assert!(result.within_latency_budget(case));
     }
 }

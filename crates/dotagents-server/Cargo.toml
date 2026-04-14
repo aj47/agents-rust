@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 dotagents-core = { path = "../dotagents-core" }
+dotagents-runtime = { path = "../dotagents-runtime" }
 futures-core.workspace = true
 futures-util.workspace = true
 serde.workspace = true

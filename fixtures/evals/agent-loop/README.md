@@ -7,5 +7,9 @@ Rules:
 - keep prompts realistic, not toy prompts
 - use deterministic verifiers
 - require explicit `backend` values on `implemented` cases
+- keep implemented deterministic backends limited to:
+  - `deterministic_fake_provider`
+  - `deterministic_plan_json_provider`
+  - `deterministic_retry_fallback_provider`
 - prefer exact or structured checks over fuzzy grading for core regressions
 - update the parity ledger when a new eval unlocks a capability

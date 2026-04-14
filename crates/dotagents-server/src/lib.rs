@@ -6,9 +6,13 @@ use axum::{
     Json, Router,
 };
 use dotagents_core::{AgentTurn, Conversation, Message, SessionStore};
+use dotagents_runtime::{
+    execute_with_retry_and_fallback, DeterministicFakeProvider, RetryPolicy,
+    BACKEND_DETERMINISTIC_FAKE_PROVIDER,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{convert::Infallible, net::SocketAddr};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use tower_http::{
     cors::{Any, CorsLayer},
     trace::TraceLayer,
@@ -19,7 +23,10 @@ pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3777";
 #[derive(Clone)]
 struct AppState {
     store: SessionStore,
+    prompt_executor: PromptExecutor,
 }
+
+type PromptExecutor = Arc<dyn Fn(&str) -> anyhow::Result<String> + Send + Sync>;
 
 #[derive(Deserialize)]
 struct CreateSessionRequest {
@@ -57,8 +64,13 @@ pub fn server_addr_from_env() -> anyhow::Result<SocketAddr> {
 }
 
 pub fn app() -> Router {
+    app_with_prompt_executor(default_prompt_executor())
+}
+
+fn app_with_prompt_executor(prompt_executor: PromptExecutor) -> Router {
     let state = AppState {
         store: SessionStore::new(),
+        prompt_executor,
     };
 
     Router::new()
@@ -73,6 +85,22 @@ pub fn app() -> Router {
                 .allow_headers(Any),
         )
         .layer(TraceLayer::new_for_http())
+}
+
+fn default_prompt_executor() -> PromptExecutor {
+    let retry_policy = RetryPolicy::new(2).expect("default retry policy should be valid");
+    Arc::new(move |prompt: &str| {
+        let result = execute_with_retry_and_fallback(
+            prompt,
+            BACKEND_DETERMINISTIC_FAKE_PROVIDER,
+            &DeterministicFakeProvider,
+            BACKEND_DETERMINISTIC_FAKE_PROVIDER,
+            &DeterministicFakeProvider,
+            &retry_policy,
+        )
+        .expect("default deterministic runtime prompt execution should not fail");
+        Ok(result.output)
+    })
 }
 
 fn api_routes(prefix: &str) -> Router<AppState> {
@@ -162,9 +190,11 @@ async fn post_message(
     Path(id): Path<String>,
     Json(payload): Json<CreateMessageRequest>,
 ) -> Result<(StatusCode, Json<AgentTurn>), StatusCode> {
+    let assistant_content =
+        (state.prompt_executor)(&payload.content).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let turn = state
         .store
-        .append_user_turn(&id, payload.content)
+        .append_user_turn_with_assistant(&id, payload.content, assistant_content)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok((StatusCode::CREATED, Json(turn)))
@@ -220,6 +250,44 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde_json::Value;
     use tower::ServiceExt;
+
+    #[derive(Clone, Debug)]
+    struct AlwaysFailingProvider;
+
+    impl dotagents_runtime::FalliblePromptProvider for AlwaysFailingProvider {
+        fn complete(&self, _prompt: &str) -> anyhow::Result<String> {
+            Err(anyhow::anyhow!("deterministic primary failure"))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct DeterministicFallbackProvider;
+
+    impl dotagents_runtime::FalliblePromptProvider for DeterministicFallbackProvider {
+        fn complete(&self, prompt: &str) -> anyhow::Result<String> {
+            Ok(format!("fallback response for `{prompt}`"))
+        }
+    }
+
+    fn fallback_test_prompt_executor() -> PromptExecutor {
+        let retry_policy = RetryPolicy::new(2).expect("test retry policy should be valid");
+        Arc::new(move |prompt: &str| {
+            let result = execute_with_retry_and_fallback(
+                prompt,
+                "primary_test_backend",
+                &AlwaysFailingProvider,
+                "fallback_test_backend",
+                &DeterministicFallbackProvider,
+                &retry_policy,
+            )
+            .expect("fallback test executor should always produce output");
+            Ok(result.output)
+        })
+    }
+
+    fn always_failing_prompt_executor() -> PromptExecutor {
+        Arc::new(|_prompt: &str| Err(anyhow::anyhow!("deterministic prompt execution failure")))
+    }
 
     fn request(method: Method, uri: &str) -> Request<Body> {
         Request::builder()
@@ -431,6 +499,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_route_uses_runtime_retry_fallback_path() {
+        let router = app_with_prompt_executor(fallback_test_prompt_executor());
+
+        let created = router
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/v1/sessions",
+                json!({ "title": "Retry fallback integration" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let session: Conversation = read_json(created).await;
+
+        let posted_message = router
+            .oneshot(json_request(
+                Method::POST,
+                &format!("/v1/sessions/{}/messages", session.id),
+                json!({ "content": "Inspect config and patch it." }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(posted_message.status(), StatusCode::CREATED);
+        let turn: AgentTurn = read_json(posted_message).await;
+        assert_eq!(turn.user_message.content, "Inspect config and patch it.");
+        assert_eq!(
+            turn.assistant_message.content,
+            "fallback response for `Inspect config and patch it.`"
+        );
+    }
+
+    #[tokio::test]
     async fn returns_not_found_for_unknown_sessions() {
         let router = app();
         let missing_id = "missing-session";
@@ -491,5 +592,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn returns_internal_error_when_prompt_execution_fails() {
+        let router = app_with_prompt_executor(always_failing_prompt_executor());
+
+        let created = router
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/v1/sessions",
+                json!({ "title": "Prompt failure integration" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let session: Conversation = read_json(created).await;
+
+        let posted_message = router
+            .oneshot(json_request(
+                Method::POST,
+                &format!("/v1/sessions/{}/messages", session.id),
+                json!({ "content": "force runtime error" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(posted_message.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

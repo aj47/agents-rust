@@ -53,7 +53,8 @@
     },
     {
       "id": "medium_tool_reasoning",
-      "status": "planned",
+      "status": "implemented",
+      "backend": "deterministic_retry_fallback_provider",
       "surface": "server",
       "size": "medium",
       "prompt": "Inspect a fixture workspace, identify the required config fix, and return the patch summary and target file paths as JSON.",

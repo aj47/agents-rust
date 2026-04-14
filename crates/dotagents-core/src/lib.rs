@@ -40,6 +40,10 @@ impl Message {
     }
 }
 
+pub fn assistant_placeholder_response(content: &str) -> String {
+    format!("MVP response: I heard `{content}`. Model integration is pending.")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VoiceState {
     pub active: bool,
@@ -120,13 +124,21 @@ impl SessionStore {
     }
 
     pub async fn append_user_turn(&self, session_id: &str, content: String) -> Option<AgentTurn> {
+        let assistant_content = assistant_placeholder_response(&content);
+        self.append_user_turn_with_assistant(session_id, content, assistant_content)
+            .await
+    }
+
+    pub async fn append_user_turn_with_assistant(
+        &self,
+        session_id: &str,
+        user_content: String,
+        assistant_content: String,
+    ) -> Option<AgentTurn> {
         let mut sessions = self.sessions.write().await;
         let session = sessions.get_mut(session_id)?;
-        let user_message = Message::new(Role::User, content.clone());
-        let assistant_message = Message::new(
-            Role::Assistant,
-            format!("MVP response: I heard `{content}`. Model integration is pending."),
-        );
+        let user_message = Message::new(Role::User, user_content);
+        let assistant_message = Message::new(Role::Assistant, assistant_content);
         session.messages.push(user_message.clone());
         session.messages.push(assistant_message.clone());
         session.state = SessionState::Idle;
@@ -185,6 +197,25 @@ mod tests {
         assert_eq!(turn.user_message.role, Role::User);
         assert_eq!(turn.assistant_message.role, Role::Assistant);
         assert_eq!(turn.session.messages.len(), 2);
+        assert_eq!(
+            turn.assistant_message.content,
+            assistant_placeholder_response("hello")
+        );
+    }
+
+    #[tokio::test]
+    async fn appends_user_turn_with_runtime_assistant_content() {
+        let store = SessionStore::new();
+        let session = store.create_session("test").await;
+        let turn = store
+            .append_user_turn_with_assistant(&session.id, "hello".into(), "runtime output".into())
+            .await
+            .unwrap();
+
+        assert_eq!(turn.user_message.role, Role::User);
+        assert_eq!(turn.assistant_message.role, Role::Assistant);
+        assert_eq!(turn.assistant_message.content, "runtime output");
+        assert_eq!(turn.session.messages.len(), 2);
     }
 
     #[tokio::test]
@@ -213,6 +244,10 @@ mod tests {
         assert!(store.get_session("missing").await.is_none());
         assert!(store
             .append_user_turn("missing", "hello".into())
+            .await
+            .is_none());
+        assert!(store
+            .append_user_turn_with_assistant("missing", "hello".into(), "runtime".into())
             .await
             .is_none());
         assert!(store.set_voice_active("missing", true).await.is_none());

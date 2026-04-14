@@ -204,6 +204,7 @@ dependencies = [
  "anyhow",
  "axum",
  "dotagents-core",
+ "dotagents-runtime",
  "futures-core",
  "futures-util",
  "serde",
