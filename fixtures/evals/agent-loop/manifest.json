@@ -5,6 +5,7 @@
     {
       "id": "mvp_text_roundtrip",
       "status": "implemented",
+      "backend": "deterministic_fake_provider",
       "surface": "server+tui",
       "size": "small",
       "prompt": "Summarize the workspace status in one sentence.",

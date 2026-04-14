@@ -37,6 +37,7 @@ Each case should define:
 
 - `id`
 - `status`
+- `backend` (optional until real providers land; current implemented case uses `deterministic_fake_provider`)
 - `surface`
 - `size`
 - `prompt`
@@ -45,7 +46,7 @@ Each case should define:
 
 ## Current Direction
 
-The first implemented eval is intentionally small and matches the current placeholder agent loop.
+The first implemented eval is intentionally small and now executes through the `dotagents-runtime` deterministic fake provider.
 
 The next medium evals should cover:
 

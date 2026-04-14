@@ -6,6 +6,7 @@ The current workspace is the first migration surface toward `dotagents-mono` des
 
 - `crates/dotagents-core`: shared session, message, voice-state models plus an in-memory store.
 - `crates/dotagents-config`: `.agents` frontmatter parsing plus global/workspace layered config loading and merge semantics.
+- `crates/dotagents-runtime`: testable prompt-to-result runtime surface with eval-manifest execution and deterministic fake provider.
 - `crates/dotagents-server`: Axum HTTP server with mobile-compatible REST/SSE compatibility routes.
 - `apps/opentui-desktop`: OpenTUI React desktop frontend for the voice-first workflow.
 
