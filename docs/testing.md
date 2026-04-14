@@ -33,7 +33,7 @@ The full gate runs:
 
 - Unit tests: pure state transitions, config parsing, and domain logic
 - Fixture tests: deterministic global/workspace `.agents` layering expectations under `fixtures/parity/agents-layering/`
-- Runtime eval tests: manifest-backed prompt-to-result execution checks in `dotagents-runtime`, including backend dispatch, retry/fallback paths, deterministic tool-adapter orchestration, deterministic process-backed MCP-bound adapter paths, fixture-process-backed JSON-RPC stdio-session MCP adapter paths, and unsupported-backend failures
+- Runtime eval tests: manifest-backed prompt-to-result execution checks in `dotagents-runtime`, including backend dispatch, retry/fallback paths, deterministic tool-adapter orchestration, deterministic process-backed MCP-bound adapter paths, fixture-process-backed JSON-RPC stdio-session MCP adapter paths, external-command stdio-session overrides, and unsupported-backend failures
 - Contract tests: HTTP, SSE, serialization, and provider adapter boundaries
 - Integration tests: multi-crate behavior and persistence boundaries
 - E2E tests: server plus UI or agent-loop flows with real verifiers
@@ -46,7 +46,7 @@ The full gate runs:
 - Implemented eval cases must declare an explicit `backend` in the manifest.
 - Implemented eval cases that require tool orchestration must declare explicit `tool_adapters` in the manifest.
 - Model backends should be swappable so the same eval set can run on Codex auth or OpenRouter.
-- The server `POST /sessions/:id/messages` path should be exercised with deterministic runtime retry/fallback and tool-adapter behavior in contract tests when orchestration changes.
+- The server `POST /sessions/:id/messages` path should be exercised with deterministic runtime retry/fallback and tool-adapter behavior in contract tests when orchestration changes, including external stdio-session command override wiring when that path changes.
 
 ## Tooling Setup
 

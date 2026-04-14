@@ -10,8 +10,9 @@ use dotagents_runtime::{
     execute_with_retry_and_fallback, execute_with_retry_fallback_and_tool_adapters,
     DeterministicAgentsLayeringJsonProvider, DeterministicFakeProvider,
     DeterministicToolReasoningJsonProvider, FalliblePromptProvider,
-    RetryFallbackWithToolAdaptersRequest, RetryPolicy, ToolAdapterRegistry,
-    BACKEND_DETERMINISTIC_FAKE_PROVIDER, BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER,
+    RetryFallbackWithToolAdaptersRequest, RetryPolicy, StdioSessionMcpToolCommand,
+    ToolAdapterRegistry, BACKEND_DETERMINISTIC_FAKE_PROVIDER,
+    BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER,
     BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER, TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
     TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER,
 };
@@ -27,6 +28,8 @@ pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3777";
 const DEFAULT_PRIMARY_TOOL_BACKEND: &str = "deterministic_transient_primary_provider";
 const DEFAULT_TOOL_PROMPT_TRIGGER: &str = "inspect";
 const DEFAULT_LAYERING_PROMPT_TRIGGER: &str = ".agents config";
+const DOTAGENTS_LAYERING_MCP_STDIO_SESSION_COMMAND_ENV: &str =
+    "DOTAGENTS_LAYERING_MCP_STDIO_SESSION_COMMAND";
 
 #[derive(Clone)]
 struct AppState {
@@ -116,10 +119,36 @@ fn should_use_agents_layering_runtime_path(prompt: &str) -> bool {
         .contains(DEFAULT_LAYERING_PROMPT_TRIGGER)
 }
 
-fn default_prompt_executor() -> PromptExecutor {
+fn layering_tool_registry_from_env() -> ToolAdapterRegistry {
+    let env_value = std::env::var(DOTAGENTS_LAYERING_MCP_STDIO_SESSION_COMMAND_ENV).ok();
+    let command_override = parse_layering_command_override(env_value.as_deref());
+
+    layering_tool_registry(command_override)
+}
+
+fn parse_layering_command_override(raw_value: Option<&str>) -> Option<String> {
+    let value = raw_value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn layering_tool_registry(command_override: Option<String>) -> ToolAdapterRegistry {
+    match command_override {
+        Some(command) => ToolAdapterRegistry::with_agents_layering_stdio_session_command(
+            StdioSessionMcpToolCommand::new("sh", vec!["-c".to_string(), command]),
+        ),
+        None => ToolAdapterRegistry::with_deterministic_stdio_session_defaults(),
+    }
+}
+
+fn prompt_executor_with_layering_registry(
+    layering_tool_registry: ToolAdapterRegistry,
+) -> PromptExecutor {
     let retry_policy = RetryPolicy::new(2).expect("default retry policy should be valid");
     let inspect_tool_registry = ToolAdapterRegistry::with_deterministic_defaults();
-    let layering_tool_registry = ToolAdapterRegistry::with_deterministic_stdio_session_defaults();
     let inspect_tool_adapters = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
     let layering_tool_adapters = vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()];
     Arc::new(move |prompt: &str| {
@@ -168,6 +197,10 @@ fn default_prompt_executor() -> PromptExecutor {
         .expect("default deterministic runtime prompt execution should not fail");
         Ok(result.output)
     })
+}
+
+fn default_prompt_executor() -> PromptExecutor {
+    prompt_executor_with_layering_registry(layering_tool_registry_from_env())
 }
 
 fn api_routes(prefix: &str) -> Router<AppState> {
@@ -691,6 +724,93 @@ mod tests {
         );
         assert_eq!(reports[0]["output"]["session_request_id"], 1);
         assert_eq!(reports[0]["output"]["session_initialized"], true);
+    }
+
+    #[tokio::test]
+    async fn message_route_supports_external_stdio_session_command_override() {
+        let layering_registry = ToolAdapterRegistry::with_agents_layering_stdio_session_command(
+            StdioSessionMcpToolCommand::new(
+                "sh",
+                vec![
+                    "-c".to_string(),
+                    "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"external-session-agents-layering-reporter\",\"initialized\":true}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"winning_agent_id\":\"workspace-agent\",\"selected_skills\":[\"planning\",\"tooling\",\"delivery\"],\"overridden_keys\":[\"model\",\"instructions\",\"skills\"],\"analysis_scope\":\"external stdio session live report\",\"transport\":\"external_process_stdio_jsonrpc_session\",\"session_id\":\"external-session-agents-layering-reporter\",\"session_request_id\":1}}'"
+                        .to_string(),
+                ],
+            ),
+        );
+        let router =
+            app_with_prompt_executor(prompt_executor_with_layering_registry(layering_registry));
+
+        let created = router
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/v1/sessions",
+                json!({ "title": "External stdio layering integration" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let session: Conversation = read_json(created).await;
+
+        let posted_message = router
+            .oneshot(json_request(
+                Method::POST,
+                &format!("/v1/sessions/{}/messages", session.id),
+                json!({ "content": "Load global and workspace .agents config through a stateful MCP stdio session and report the winning agent, selected skills, and overridden keys as structured JSON." }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(posted_message.status(), StatusCode::CREATED);
+        let turn: AgentTurn = read_json(posted_message).await;
+
+        let assistant_payload: Value = serde_json::from_str(&turn.assistant_message.content)
+            .expect("external stdio session prompts should return deterministic JSON output");
+        assert_eq!(assistant_payload["winning_agent_id"], "workspace-agent");
+        assert_eq!(
+            assistant_payload["tool_adapter_reports"][0]["output"]["transport"],
+            "external_process_stdio_jsonrpc_session"
+        );
+        assert_eq!(
+            assistant_payload["tool_adapter_reports"][0]["output"]["session_id"],
+            "external-session-agents-layering-reporter"
+        );
+        assert_eq!(
+            assistant_payload["tool_adapter_reports"][0]["output"]["session_request_id"],
+            1
+        );
+    }
+
+    #[test]
+    fn layering_tool_registry_uses_command_override_when_present() {
+        let layering_registry = layering_tool_registry(Some(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"external-session-agents-layering-reporter\",\"initialized\":true}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"winning_agent_id\":\"workspace-agent\",\"selected_skills\":[\"planning\",\"tooling\",\"delivery\"],\"overridden_keys\":[\"model\",\"instructions\",\"skills\"],\"analysis_scope\":\"external stdio session live report\",\"transport\":\"external_process_stdio_jsonrpc_session\",\"session_id\":\"external-session-agents-layering-reporter\",\"session_request_id\":1}}'".to_string(),
+        ));
+        let required = vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()];
+        let reports = layering_registry
+            .execute_required("inspect workspace", &required)
+            .expect("override registry should execute configured stdio session command");
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].output["transport"],
+            "external_process_stdio_jsonrpc_session"
+        );
+        assert_eq!(
+            reports[0].output["session_id"],
+            "external-session-agents-layering-reporter"
+        );
+    }
+
+    #[test]
+    fn parse_layering_command_override_trims_and_rejects_empty_values() {
+        assert_eq!(parse_layering_command_override(None), None);
+        assert_eq!(parse_layering_command_override(Some("")), None);
+        assert_eq!(parse_layering_command_override(Some("   \n\t  ")), None);
+        assert_eq!(
+            parse_layering_command_override(Some("  echo hi  ")),
+            Some("echo hi".to_string())
+        );
     }
 
     #[tokio::test]

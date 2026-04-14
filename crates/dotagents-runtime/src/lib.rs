@@ -67,12 +67,27 @@ pub struct EvalCase {
     #[serde(default)]
     pub backend: Option<String>,
     #[serde(default)]
+    pub stdio_session_command: Option<StdioSessionCommandConfig>,
+    #[serde(default)]
     pub tool_adapters: Vec<String>,
     pub surface: String,
     pub size: String,
     pub prompt: String,
     pub verifier: OutputVerifier,
     pub latency_budget_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct StdioSessionCommandConfig {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl StdioSessionCommandConfig {
+    pub fn to_command(&self) -> StdioSessionMcpToolCommand {
+        StdioSessionMcpToolCommand::new(self.program.clone(), self.args.clone())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -490,20 +505,19 @@ impl McpToolClient for DeterministicStdioSessionMcpToolClient {
             "tools/call",
             request_id,
         )?;
-        payload.insert(
-            "analysis_scope".to_string(),
-            Value::String(format!(
-                "deterministic stdio-session live jsonrpc process report for prompt: {prompt}"
-            )),
-        );
-        payload.insert(
-            "transport".to_string(),
-            Value::String(STDIO_SESSION_PROCESS_TRANSPORT.to_string()),
-        );
-        payload.insert(
-            "session_id".to_string(),
-            Value::String(state.session_id.clone()),
-        );
+        payload
+            .entry("analysis_scope".to_string())
+            .or_insert_with(|| {
+                Value::String(format!(
+                    "deterministic stdio-session live jsonrpc process report for prompt: {prompt}"
+                ))
+            });
+        payload
+            .entry("transport".to_string())
+            .or_insert_with(|| Value::String(STDIO_SESSION_PROCESS_TRANSPORT.to_string()));
+        payload
+            .entry("session_id".to_string())
+            .or_insert_with(|| Value::String(state.session_id.clone()));
         payload.insert("session_request_id".to_string(), Value::from(request_id));
         payload.insert(
             "session_initialized".to_string(),
@@ -564,16 +578,32 @@ impl ToolAdapterRegistry {
     }
 
     pub fn with_deterministic_stdio_session_defaults() -> Self {
+        Self::with_agents_layering_stdio_session_command(StdioSessionMcpToolCommand::new(
+            "sh",
+            vec![
+                "-c".to_string(),
+                DETERMINISTIC_STDIO_SESSION_LAYERING_COMMAND.to_string(),
+            ],
+        ))
+    }
+
+    pub fn with_agents_layering_stdio_session_command(command: StdioSessionMcpToolCommand) -> Self {
+        let mut commands = HashMap::new();
+        commands.insert(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string(), command);
+        Self::with_stdio_session_commands(commands)
+    }
+
+    fn with_stdio_session_commands(commands: HashMap<String, StdioSessionMcpToolCommand>) -> Self {
         let mut registry = Self::new();
+        let adapter_ids: Vec<String> = commands.keys().cloned().collect();
         let client: Arc<dyn McpToolClient> =
-            Arc::new(DeterministicStdioSessionMcpToolClient::default());
-        registry.register(
-            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
-            Arc::new(McpBoundToolAdapter::new(
-                TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
-                client,
-            )),
-        );
+            Arc::new(DeterministicStdioSessionMcpToolClient::new(commands));
+        for adapter_id in adapter_ids {
+            registry.register(
+                adapter_id.clone(),
+                Arc::new(McpBoundToolAdapter::new(adapter_id, Arc::clone(&client))),
+            );
+        }
         registry
     }
 
@@ -856,8 +886,15 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
             }
             Some(BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER) => {
                 let policy = RetryPolicy { max_attempts: 2 };
-                let tool_registry =
-                    ToolAdapterRegistry::with_deterministic_stdio_session_defaults();
+                let tool_registry = case
+                    .stdio_session_command
+                    .as_ref()
+                    .map(|command| {
+                        ToolAdapterRegistry::with_agents_layering_stdio_session_command(
+                            command.to_command(),
+                        )
+                    })
+                    .unwrap_or_else(ToolAdapterRegistry::with_deterministic_stdio_session_defaults);
                 execute_with_retry_fallback_and_tool_adapters(
                     RetryFallbackWithToolAdaptersRequest {
                         prompt: &case.prompt,
@@ -1017,6 +1054,31 @@ mod tests {
             vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()]
         );
         assert_eq!(stdio_layering_case.status, EvalCaseStatus::Implemented);
+        assert!(stdio_layering_case.stdio_session_command.is_none());
+
+        let external_stdio_layering_case =
+            find_case_by_id(&manifest, "medium_agents_layering_stdio_session_external")
+                .expect("medium_agents_layering_stdio_session_external case should exist");
+        assert_eq!(
+            external_stdio_layering_case.backend.as_deref(),
+            Some(BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER)
+        );
+        assert_eq!(
+            external_stdio_layering_case.tool_adapters,
+            vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()]
+        );
+        assert_eq!(
+            external_stdio_layering_case
+                .stdio_session_command
+                .as_ref()
+                .expect("external stdio case should include command override")
+                .program,
+            "sh".to_string()
+        );
+        assert_eq!(
+            external_stdio_layering_case.status,
+            EvalCaseStatus::Implemented
+        );
     }
 
     #[test]
@@ -1657,6 +1719,33 @@ mod tests {
     }
 
     #[test]
+    fn tool_adapter_registry_supports_custom_agents_layering_stdio_session_command() {
+        let command = StdioSessionMcpToolCommand::new(
+            "sh",
+            vec![
+                "-c".to_string(),
+                "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"external-session-agents-layering-reporter\",\"initialized\":true}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"winning_agent_id\":\"workspace-agent\",\"selected_skills\":[\"planning\",\"tooling\",\"delivery\"],\"overridden_keys\":[\"model\",\"instructions\",\"skills\"],\"analysis_scope\":\"external stdio session live report\",\"transport\":\"external_process_stdio_jsonrpc_session\",\"session_id\":\"external-session-agents-layering-reporter\",\"session_request_id\":1}}'"
+                    .to_string(),
+            ],
+        );
+        let registry = ToolAdapterRegistry::with_agents_layering_stdio_session_command(command);
+        let required = vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()];
+        let reports = registry
+            .execute_required("inspect workspace", &required)
+            .expect("custom stdio session command should execute");
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].output["transport"],
+            Value::String("external_process_stdio_jsonrpc_session".to_string())
+        );
+        assert_eq!(
+            reports[0].output["session_id"],
+            Value::String("external-session-agents-layering-reporter".to_string())
+        );
+    }
+
+    #[test]
     fn tool_adapter_registry_surfaces_adapter_execution_failures() {
         let mut registry = ToolAdapterRegistry::new();
         registry.register("failing_adapter", Arc::new(FailingToolAdapter));
@@ -1915,6 +2004,49 @@ mod tests {
         assert_eq!(
             output_json["tool_adapter_reports"][0]["output"]["session_id"],
             "deterministic-session-agents-layering-reporter"
+        );
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["session_request_id"],
+            1
+        );
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["session_initialized"],
+            true
+        );
+        assert!(result.within_latency_budget(case));
+    }
+
+    #[test]
+    fn executes_medium_agents_layering_stdio_session_external_case() {
+        let manifest = load_manifest();
+        let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
+        let result = runtime
+            .run_implemented_case_by_id(&manifest, "medium_agents_layering_stdio_session_external")
+            .expect("implemented external stdio session case should execute");
+        let case = find_case_by_id(&manifest, "medium_agents_layering_stdio_session_external")
+            .expect("case should exist");
+
+        assert_eq!(
+            result.case_id,
+            "medium_agents_layering_stdio_session_external"
+        );
+        assert!(result.verified);
+        assert!(result.fallback_used);
+        assert_eq!(
+            result.backend_used,
+            BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER
+        );
+        assert_eq!(result.attempts, 3);
+
+        let output_json: Value = serde_json::from_str(&result.output)
+            .expect("external stdio session output should be valid json");
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["transport"],
+            "external_process_stdio_jsonrpc_session"
+        );
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["session_id"],
+            "external-session-agents-layering-reporter"
         );
         assert_eq!(
             output_json["tool_adapter_reports"][0]["output"]["session_request_id"],

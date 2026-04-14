@@ -7,6 +7,7 @@ Rules:
 - keep prompts realistic, not toy prompts
 - use deterministic verifiers
 - require explicit `backend` values on `implemented` cases
+- allow optional `stdio_session_command` on `deterministic_mcp_stdio_session_provider` cases to exercise external stdio-session server command overrides
 - require explicit `tool_adapters` on `implemented` cases that depend on adapter orchestration
 - keep implemented deterministic backends limited to:
   - `deterministic_fake_provider`
@@ -15,6 +16,7 @@ Rules:
   - `deterministic_mcp_live_process_provider`
   - `deterministic_mcp_stdio_session_provider`
 - `deterministic_mcp_stdio_session_provider` must execute through a long-lived fixture JSON-RPC stdio session process
+- external stdio-session eval cases must keep deterministic JSON-RPC responses fixture-backed via explicit `stdio_session_command` values
 - keep deterministic tool adapters limited to:
   - `workspace_patch_analyzer`
   - `agents_layering_reporter`

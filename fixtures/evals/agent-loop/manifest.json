@@ -62,6 +62,35 @@
       "latency_budget_ms": 4500
     },
     {
+      "id": "medium_agents_layering_stdio_session_external",
+      "status": "implemented",
+      "backend": "deterministic_mcp_stdio_session_provider",
+      "stdio_session_command": {
+        "program": "sh",
+        "args": [
+          "-c",
+          "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"external-session-agents-layering-reporter\",\"initialized\":true}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"winning_agent_id\":\"workspace-agent\",\"selected_skills\":[\"planning\",\"tooling\",\"delivery\"],\"overridden_keys\":[\"model\",\"instructions\",\"skills\"],\"analysis_scope\":\"external stdio session live report\",\"transport\":\"external_process_stdio_jsonrpc_session\",\"session_id\":\"external-session-agents-layering-reporter\",\"session_request_id\":1}}'"
+        ]
+      },
+      "tool_adapters": [
+        "agents_layering_reporter"
+      ],
+      "surface": "server",
+      "size": "medium",
+      "prompt": "Load global and workspace .agents config through a stateful MCP stdio session using an external server command override and report the winning agent, selected skills, and overridden keys as structured JSON.",
+      "verifier": {
+        "type": "contains_all",
+        "values": [
+          "\"winning_agent_id\":\"workspace-agent\"",
+          "\"transport\":\"external_process_stdio_jsonrpc_session\"",
+          "\"session_id\":\"external-session-agents-layering-reporter\"",
+          "\"session_request_id\":1",
+          "\"session_initialized\":true"
+        ]
+      },
+      "latency_budget_ms": 5000
+    },
+    {
       "id": "medium_agent_plan_execution",
       "status": "implemented",
       "backend": "deterministic_plan_json_provider",
