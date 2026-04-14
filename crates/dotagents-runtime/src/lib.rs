@@ -82,11 +82,20 @@ pub struct StdioSessionCommandConfig {
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub latency_budget_ms: Option<u64>,
 }
 
 impl StdioSessionCommandConfig {
     pub fn to_command(&self) -> StdioSessionMcpToolCommand {
-        StdioSessionMcpToolCommand::new(self.program.clone(), self.args.clone())
+        match self.latency_budget_ms {
+            Some(latency_budget_ms) => StdioSessionMcpToolCommand::with_latency_budget(
+                self.program.clone(),
+                self.args.clone(),
+                latency_budget_ms,
+            ),
+            None => StdioSessionMcpToolCommand::new(self.program.clone(), self.args.clone()),
+        }
     }
 }
 
@@ -271,6 +280,7 @@ impl McpToolClient for ProcessMcpToolClient {
 pub struct StdioSessionMcpToolCommand {
     pub program: String,
     pub args: Vec<String>,
+    pub latency_budget_ms: Option<u64>,
 }
 
 impl StdioSessionMcpToolCommand {
@@ -278,6 +288,19 @@ impl StdioSessionMcpToolCommand {
         Self {
             program: program.into(),
             args,
+            latency_budget_ms: None,
+        }
+    }
+
+    pub fn with_latency_budget(
+        program: impl Into<String>,
+        args: Vec<String>,
+        latency_budget_ms: u64,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            latency_budget_ms: Some(latency_budget_ms),
         }
     }
 }
@@ -436,6 +459,8 @@ impl McpToolClient for DeterministicStdioSessionMcpToolClient {
         let command = self.commands.get(adapter_id).ok_or_else(|| {
             anyhow!("stdio session mcp client does not provide tool `{adapter_id}`")
         })?;
+        let latency_budget_ms = command.latency_budget_ms;
+        let started_at = Instant::now();
 
         let mut sessions = self
             .sessions
@@ -523,6 +548,23 @@ impl McpToolClient for DeterministicStdioSessionMcpToolClient {
             "session_initialized".to_string(),
             Value::Bool(session_initialized),
         );
+        let latency_ms = started_at.elapsed().as_millis();
+        payload.insert("latency_ms".to_string(), Value::from(latency_ms as u64));
+        if let Some(latency_budget_ms) = latency_budget_ms {
+            let within_budget = latency_ms <= u128::from(latency_budget_ms);
+            payload.insert(
+                "latency_budget_ms".to_string(),
+                Value::from(latency_budget_ms),
+            );
+            payload.insert(
+                "latency_budget_within".to_string(),
+                Value::Bool(within_budget),
+            );
+            ensure!(
+                within_budget,
+                "stdio session mcp tool `{adapter_id}` exceeded latency budget {latency_budget_ms}ms with observed {latency_ms}ms"
+            );
+        }
         Ok(Value::Object(payload))
     }
 }
@@ -994,6 +1036,38 @@ mod tests {
     }
 
     #[test]
+    fn stdio_session_command_config_to_command_defaults_to_no_budget() {
+        let config = StdioSessionCommandConfig {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "echo '{}'".to_string()],
+            latency_budget_ms: None,
+        };
+        let command = config.to_command();
+        assert_eq!(command.program, "sh");
+        assert_eq!(
+            command.args,
+            vec!["-c".to_string(), "echo '{}'".to_string()]
+        );
+        assert_eq!(command.latency_budget_ms, None);
+    }
+
+    #[test]
+    fn stdio_session_command_config_to_command_preserves_budget() {
+        let config = StdioSessionCommandConfig {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "echo '{}'".to_string()],
+            latency_budget_ms: Some(5000),
+        };
+        let command = config.to_command();
+        assert_eq!(command.program, "sh");
+        assert_eq!(
+            command.args,
+            vec!["-c".to_string(), "echo '{}'".to_string()]
+        );
+        assert_eq!(command.latency_budget_ms, Some(5000));
+    }
+
+    #[test]
     fn loads_eval_manifest_fixture() {
         let manifest = load_manifest();
         assert_eq!(manifest.version, 1);
@@ -1074,6 +1148,14 @@ mod tests {
                 .expect("external stdio case should include command override")
                 .program,
             "sh".to_string()
+        );
+        assert_eq!(
+            external_stdio_layering_case
+                .stdio_session_command
+                .as_ref()
+                .expect("external stdio case should include command override")
+                .latency_budget_ms,
+            Some(5000)
         );
         assert_eq!(
             external_stdio_layering_case.status,
@@ -1719,6 +1801,28 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_stdio_session_mcp_tool_client_enforces_latency_budget() {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string(),
+            StdioSessionMcpToolCommand::with_latency_budget(
+                "sh",
+                vec![
+                    "-c".to_string(),
+                    "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"fixture-session\"}}'; read _; sleep 0.02; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"winning_agent_id\":\"workspace-agent\"}}'"
+                        .to_string(),
+                ],
+                1,
+            ),
+        );
+        let client = DeterministicStdioSessionMcpToolClient::new(commands);
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("over-budget stdio session command should fail");
+        assert!(error.to_string().contains("exceeded latency budget 1ms"));
+    }
+
+    #[test]
     fn tool_adapter_registry_supports_custom_agents_layering_stdio_session_command() {
         let command = StdioSessionMcpToolCommand::new(
             "sh",
@@ -2055,6 +2159,19 @@ mod tests {
         assert_eq!(
             output_json["tool_adapter_reports"][0]["output"]["session_initialized"],
             true
+        );
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["latency_budget_ms"],
+            5000
+        );
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["latency_budget_within"],
+            true
+        );
+        assert!(
+            output_json["tool_adapter_reports"][0]["output"]["latency_ms"]
+                .as_u64()
+                .is_some()
         );
         assert!(result.within_latency_budget(case));
     }

@@ -38,7 +38,7 @@ Each case should define:
 - `id`
 - `status`
 - `backend` (`implemented` cases require an explicit backend; current deterministic backends are `deterministic_fake_provider`, `deterministic_plan_json_provider`, `deterministic_retry_fallback_provider`, `deterministic_mcp_live_process_provider`, and `deterministic_mcp_stdio_session_provider`)
-- `stdio_session_command` (optional external command override for `deterministic_mcp_stdio_session_provider`; includes `program` and `args`)
+- `stdio_session_command` (optional external command override for `deterministic_mcp_stdio_session_provider`; includes `program`, `args`, and optional `latency_budget_ms` for budget reporting/enforcement)
 - `tool_adapters` (required when an implemented case depends on tool-adapter orchestration)
 - `surface`
 - `size`
@@ -55,11 +55,11 @@ Implemented evals currently execute through deterministic runtime backends in `d
 3. `medium_tool_reasoning` via `deterministic_retry_fallback_provider` + `workspace_patch_analyzer`
 4. `medium_agents_layering` via `deterministic_mcp_live_process_provider` + `agents_layering_reporter`
 5. `medium_agents_layering_stdio_session` via `deterministic_mcp_stdio_session_provider` + `agents_layering_reporter` over a long-lived fixture JSON-RPC stdio process session
-6. `medium_agents_layering_stdio_session_external` via `deterministic_mcp_stdio_session_provider` + `agents_layering_reporter` over an external command override passed through the eval manifest
+6. `medium_agents_layering_stdio_session_external` via `deterministic_mcp_stdio_session_provider` + `agents_layering_reporter` over an external command override passed through the eval manifest, including latency-budget reporting/enforcement
 
 The next medium evals should cover:
 
-1. stateful MCP stdio session protocol against external non-fixture MCP servers with latency-budget reporting
+1. stateful MCP stdio session protocol against external non-fixture MCP servers under provider-backed runs
 2. cross-provider replay of medium tool-adapter evals under Codex auth and OpenRouter backends
 
 These evals should be reusable across providers so performance comparisons stay honest.

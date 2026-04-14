@@ -67,6 +67,7 @@
       "backend": "deterministic_mcp_stdio_session_provider",
       "stdio_session_command": {
         "program": "sh",
+        "latency_budget_ms": 5000,
         "args": [
           "-c",
           "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"external-session-agents-layering-reporter\",\"initialized\":true}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"winning_agent_id\":\"workspace-agent\",\"selected_skills\":[\"planning\",\"tooling\",\"delivery\"],\"overridden_keys\":[\"model\",\"instructions\",\"skills\"],\"analysis_scope\":\"external stdio session live report\",\"transport\":\"external_process_stdio_jsonrpc_session\",\"session_id\":\"external-session-agents-layering-reporter\",\"session_request_id\":1}}'"
