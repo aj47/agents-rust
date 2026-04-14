@@ -37,7 +37,7 @@ Each case should define:
 
 - `id`
 - `status`
-- `backend` (optional until real providers land; current implemented case uses `deterministic_fake_provider`)
+- `backend` (`implemented` cases require an explicit backend; current deterministic backends are `deterministic_fake_provider` and `deterministic_plan_json_provider`)
 - `surface`
 - `size`
 - `prompt`
@@ -46,12 +46,14 @@ Each case should define:
 
 ## Current Direction
 
-The first implemented eval is intentionally small and now executes through the `dotagents-runtime` deterministic fake provider.
+Implemented evals currently execute through deterministic runtime backends in `dotagents-runtime`:
+
+1. `mvp_text_roundtrip` via `deterministic_fake_provider`
+2. `medium_agent_plan_execution` via `deterministic_plan_json_provider`
 
 The next medium evals should cover:
 
 1. layered `.agents` config resolution with structured output verification
-2. multi-turn planning with a stable JSON answer shape
-3. tool-assisted file or config reasoning with deterministic expected output
+2. tool-assisted file or config reasoning with deterministic expected output
 
 These evals should be reusable across providers so performance comparisons stay honest.

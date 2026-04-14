@@ -33,7 +33,7 @@ The full gate runs:
 
 - Unit tests: pure state transitions, config parsing, and domain logic
 - Fixture tests: deterministic global/workspace `.agents` layering expectations under `fixtures/parity/agents-layering/`
-- Runtime eval tests: manifest-backed prompt-to-result execution checks in `dotagents-runtime`
+- Runtime eval tests: manifest-backed prompt-to-result execution checks in `dotagents-runtime`, including backend dispatch and unsupported-backend failures
 - Contract tests: HTTP, SSE, serialization, and provider adapter boundaries
 - Integration tests: multi-crate behavior and persistence boundaries
 - E2E tests: server plus UI or agent-loop flows with real verifiers
@@ -43,6 +43,7 @@ The full gate runs:
 
 - Performance is measured on verified outputs, not raw token speed.
 - Agent-loop work must update the eval manifest in `fixtures/evals/agent-loop/`.
+- Implemented eval cases must declare an explicit `backend` in the manifest.
 - Model backends should be swappable so the same eval set can run on Codex auth or OpenRouter.
 
 ## Tooling Setup

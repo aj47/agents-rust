@@ -36,7 +36,8 @@
     },
     {
       "id": "medium_agent_plan_execution",
-      "status": "planned",
+      "status": "implemented",
+      "backend": "deterministic_plan_json_provider",
       "surface": "server+tui",
       "size": "medium",
       "prompt": "Given a multi-step engineering request, produce the execution plan, chosen tools, and final answer in a stable JSON envelope.",

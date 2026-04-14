@@ -25,7 +25,8 @@ Status legend:
 | `tui.voice_toggle` | push-to-talk state toggle in OpenTUI | `apps/opentui-desktop` | typecheck + manual smoke | implemented |
 | `config.agents_layering` | layered `.agents` config loading and override semantics | `dotagents-config` | fixture tests against upstream examples | implemented |
 | `agent.loop.execution.runtime_surface` | prompt-to-result runtime API with deterministic fake provider and eval-case execution | `dotagents-runtime` | runtime unit tests + fixture-backed manifest case execution | implemented |
-| `agent.loop.execution.orchestration` | provider and tool orchestration beyond deterministic fake provider | planned runtime crates | eval harness + latency budget | planned |
+| `agent.loop.execution.orchestration.backend_dispatch` | backend-aware eval execution routing with deterministic text and deterministic JSON providers | `dotagents-runtime` | runtime unit tests + fixture-backed implemented case execution | implemented |
+| `agent.loop.execution.orchestration.tools_retries` | tool orchestration, retries, and fallback paths across provider adapters | planned runtime crates | eval harness + latency budget | planned |
 | `provider.codex_auth` | model execution through Codex auth path | planned provider crate | e2e eval fixture | planned |
 | `provider.openrouter_grok41fast` | model execution through OpenRouter using `grok-4.1-fast` | planned provider crate | e2e eval fixture | planned |
 | `tooling.mcp_execution` | MCP tool discovery and execution | planned runtime crates | contract fixtures + e2e | planned |

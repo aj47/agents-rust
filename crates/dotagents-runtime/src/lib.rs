@@ -1,8 +1,11 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+pub const BACKEND_DETERMINISTIC_FAKE_PROVIDER: &str = "deterministic_fake_provider";
+pub const BACKEND_DETERMINISTIC_PLAN_JSON_PROVIDER: &str = "deterministic_plan_json_provider";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct EvalManifest {
@@ -65,6 +68,24 @@ impl PromptProvider for DeterministicFakeProvider {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DeterministicPlanJsonProvider;
+
+impl PromptProvider for DeterministicPlanJsonProvider {
+    fn complete(&self, prompt: &str) -> String {
+        json!({
+            "plan": [
+                "parse request",
+                "select deterministic runtime path",
+                "return stable output envelope"
+            ],
+            "tools": ["none"],
+            "final_answer": format!("Deterministic plan output for: {prompt}"),
+        })
+        .to_string()
+    }
+}
+
 pub struct AgentLoopRuntime<P> {
     provider: P,
 }
@@ -78,16 +99,33 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
         self.provider.complete(prompt)
     }
 
-    pub fn run_case(&self, case: &EvalCase) -> EvalCaseResult {
-        let started_at = Instant::now();
-        let output = self.execute_prompt(&case.prompt);
+    fn execute_case_prompt(&self, case: &EvalCase) -> Result<String> {
+        match case.backend.as_deref() {
+            Some(BACKEND_DETERMINISTIC_FAKE_PROVIDER) => Ok(self.execute_prompt(&case.prompt)),
+            Some(BACKEND_DETERMINISTIC_PLAN_JSON_PROVIDER) => {
+                Ok(DeterministicPlanJsonProvider.complete(&case.prompt))
+            }
+            Some(backend) => Err(anyhow!(
+                "eval case `{}` backend `{backend}` is not supported",
+                case.id
+            )),
+            None => Err(anyhow!(
+                "implemented eval case `{}` is missing backend",
+                case.id
+            )),
+        }
+    }
 
-        EvalCaseResult {
+    pub fn run_case(&self, case: &EvalCase) -> Result<EvalCaseResult> {
+        let started_at = Instant::now();
+        let output = self.execute_case_prompt(case)?;
+
+        Ok(EvalCaseResult {
             case_id: case.id.clone(),
             verified: verify_output(&case.verifier, &output),
             output,
             latency_ms: started_at.elapsed().as_millis(),
-        }
+        })
     }
 
     pub fn run_implemented_case_by_id(
@@ -103,7 +141,7 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
             "eval case `{case_id}` is not implemented"
         );
 
-        Ok(self.run_case(case))
+        self.run_case(case)
     }
 }
 
@@ -167,6 +205,14 @@ mod tests {
         let medium_case = find_case_by_id(&manifest, "medium_tool_reasoning")
             .expect("medium_tool_reasoning case should exist");
         assert_eq!(medium_case.backend, None);
+
+        let medium_plan_case = find_case_by_id(&manifest, "medium_agent_plan_execution")
+            .expect("medium_agent_plan_execution case should exist");
+        assert_eq!(
+            medium_plan_case.backend.as_deref(),
+            Some("deterministic_plan_json_provider")
+        );
+        assert_eq!(medium_plan_case.status, EvalCaseStatus::Implemented);
     }
 
     #[test]
@@ -230,6 +276,57 @@ mod tests {
             .expect_err("planned case should not execute");
 
         assert!(error.to_string().contains("is not implemented"));
+    }
+
+    #[test]
+    fn executes_medium_plan_case_with_verified_output() {
+        let manifest = load_manifest();
+        let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
+        let result = runtime
+            .run_implemented_case_by_id(&manifest, "medium_agent_plan_execution")
+            .expect("implemented medium case should execute");
+        let case =
+            find_case_by_id(&manifest, "medium_agent_plan_execution").expect("case should exist");
+
+        assert_eq!(result.case_id, "medium_agent_plan_execution");
+        assert!(result.verified);
+        assert!(result.within_latency_budget(case));
+    }
+
+    #[test]
+    fn implemented_case_requires_backend() {
+        let mut manifest = load_manifest();
+        let case = manifest
+            .cases
+            .iter_mut()
+            .find(|case| case.id == "mvp_text_roundtrip")
+            .expect("mvp case should exist");
+        case.backend = None;
+
+        let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
+        let error = runtime
+            .run_implemented_case_by_id(&manifest, "mvp_text_roundtrip")
+            .expect_err("implemented case without backend should fail");
+
+        assert!(error.to_string().contains("is missing backend"));
+    }
+
+    #[test]
+    fn unknown_backend_is_rejected() {
+        let mut manifest = load_manifest();
+        let case = manifest
+            .cases
+            .iter_mut()
+            .find(|case| case.id == "mvp_text_roundtrip")
+            .expect("mvp case should exist");
+        case.backend = Some("unknown_backend".to_string());
+
+        let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
+        let error = runtime
+            .run_implemented_case_by_id(&manifest, "mvp_text_roundtrip")
+            .expect_err("unknown backend should fail");
+
+        assert!(error.to_string().contains("is not supported"));
     }
 
     #[test]
