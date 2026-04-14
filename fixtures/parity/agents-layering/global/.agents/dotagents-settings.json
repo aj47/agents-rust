@@ -1,0 +1,9 @@
+{
+  "textInputEnabled": false,
+  "themePreference": "light",
+  "nestedConfig": {
+    "source": "global",
+    "keepMe": true
+  },
+  "winsFromSettings": "global-settings"
+}

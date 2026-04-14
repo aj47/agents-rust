@@ -55,6 +55,11 @@ function App() {
     setSession(turn.session)
   }, [session])
 
+  const handlePromptSubmit = useCallback((value: unknown) => {
+    const nextPrompt = typeof value === "string" ? value : prompt
+    void submitPrompt(nextPrompt)
+  }, [prompt, submitPrompt])
+
   useEffect(() => {
     request<Session>("/v1/sessions", {
       method: "POST",
@@ -94,7 +99,12 @@ function App() {
         </scrollbox>
       </box>
       <box title="Prompt" style={{ border: true, height: 3 }}>
-        <input placeholder="Type, then press Enter..." focused onInput={setPrompt} onSubmit={submitPrompt} />
+        <input
+          placeholder="Type, then press Enter..."
+          focused
+          onInput={setPrompt}
+          onSubmit={handlePromptSubmit}
+        />
       </box>
       <text fg="#6b7280">{prompt ? `draft: ${prompt}` : "voice-first MVP: space toggles listening; text fallback is always available"}</text>
     </box>

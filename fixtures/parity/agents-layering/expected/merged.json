@@ -1,0 +1,160 @@
+{
+  "merged_config": {
+    "mcpMaxIterations": 12,
+    "mcpServers": {
+      "github": {
+        "args": [
+          "workspace"
+        ]
+      }
+    },
+    "modelPreset": {
+      "id": "global-default",
+      "temperature": 0.2
+    },
+    "nestedConfig": {
+      "source": "workspace"
+    },
+    "openaiApiKey": "global-key",
+    "panelPosition": "bottom-left",
+    "textInputEnabled": true,
+    "themePreference": "solarized",
+    "winsFromSettings": "global-mcp",
+    "workspaceOnlyMcp": true,
+    "workspaceOnlySetting": "enabled"
+  },
+  "has_any_agents_files": true,
+  "agents": [
+    {
+      "id": "research",
+      "kind": "agent",
+      "source": "global",
+      "frontmatter": {
+        "id": "research",
+        "kind": "agent",
+        "name": "Research Agent"
+      },
+      "body": "Research with global defaults.",
+      "relative_path": "agents/research/agent.md"
+    },
+    {
+      "id": "writer",
+      "kind": "agent",
+      "source": "workspace",
+      "frontmatter": {
+        "enabled": "false",
+        "id": "writer",
+        "kind": "agent",
+        "name": "Workspace Writer"
+      },
+      "body": "Write with workspace overrides.",
+      "relative_path": "agents/writer/agent.md"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "daily",
+      "kind": "task",
+      "source": "global",
+      "frontmatter": {
+        "enabled": "true",
+        "id": "daily",
+        "intervalMinutes": "60",
+        "kind": "task",
+        "name": "Daily Sweep"
+      },
+      "body": "Run daily checks.",
+      "relative_path": "tasks/daily/task.md"
+    },
+    {
+      "id": "shared",
+      "kind": "task",
+      "source": "workspace",
+      "frontmatter": {
+        "enabled": "false",
+        "id": "shared",
+        "intervalMinutes": "30",
+        "kind": "task",
+        "name": "Shared Workspace Task"
+      },
+      "body": "Workspace shared task body.",
+      "relative_path": "tasks/shared/task.md"
+    },
+    {
+      "id": "workspace-only",
+      "kind": "task",
+      "source": "workspace",
+      "frontmatter": {
+        "enabled": "true",
+        "kind": "task",
+        "name": "Workspace Only Task"
+      },
+      "body": "Task without explicit ID should use directory fallback.",
+      "relative_path": "tasks/workspace-only/task.md"
+    }
+  ],
+  "skills": [
+    {
+      "id": "global-only",
+      "kind": "skill",
+      "source": "global",
+      "frontmatter": {
+        "description": "uses fallback id",
+        "kind": "skill",
+        "name": "Global Only Skill"
+      },
+      "body": "No explicit id here.",
+      "relative_path": "skills/global-only/skill.md"
+    },
+    {
+      "id": "shared",
+      "kind": "skill",
+      "source": "workspace",
+      "frontmatter": {
+        "description": "workspace version",
+        "id": "shared",
+        "kind": "skill",
+        "name": "Shared Skill Workspace",
+        "updatedAt": "20"
+      },
+      "body": "Workspace shared skill.",
+      "relative_path": "skills/shared/skill.md"
+    },
+    {
+      "id": "tools/nested",
+      "kind": "skill",
+      "source": "workspace",
+      "frontmatter": {
+        "kind": "skill",
+        "name": "Nested Tool Skill"
+      },
+      "body": "Nested fallback skill id should include path.",
+      "relative_path": "skills/tools/nested/SKILL.md"
+    }
+  ],
+  "memories": [
+    {
+      "id": "mission",
+      "kind": "memory",
+      "source": "workspace",
+      "frontmatter": {
+        "id": "mission",
+        "kind": "note",
+        "title": "Workspace Mission"
+      },
+      "body": "Workspace mission memory override.",
+      "relative_path": "knowledge/mission/mission.md"
+    },
+    {
+      "id": "workspace-brief",
+      "kind": "memory",
+      "source": "workspace",
+      "frontmatter": {
+        "kind": "note",
+        "title": "Workspace Brief"
+      },
+      "body": "Workspace brief memory with fallback id.",
+      "relative_path": "knowledge/workspace-brief/workspace-brief.md"
+    }
+  ]
+}

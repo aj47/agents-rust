@@ -1,0 +1,10 @@
+{
+  "mcpMaxIterations": 5,
+  "mcpServers": {
+    "github": {
+      "command": "node",
+      "args": ["global"]
+    }
+  },
+  "winsFromSettings": "global-mcp"
+}

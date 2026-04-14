@@ -1,0 +1,7 @@
+{
+  "textInputEnabled": true,
+  "nestedConfig": {
+    "source": "workspace"
+  },
+  "workspaceOnlySetting": "enabled"
+}
