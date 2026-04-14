@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+export PATH="${HOME}/.cargo/bin:${PATH}"
+
+if command -v rustup >/dev/null 2>&1; then
+  echo "ensuring rustup component: llvm-tools-preview"
+  rustup component add llvm-tools-preview
+else
+  echo "rustup not found; relying on LLVM_COV/LLVM_PROFDATA from Xcode or Homebrew LLVM"
+fi
+
+tools=(
+  cargo-nextest
+  cargo-llvm-cov
+)
+
+for tool in "${tools[@]}"; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    echo "already installed: $tool"
+    continue
+  fi
+
+  echo "installing $tool"
+  cargo install --locked "$tool"
+done

@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "baseline_commit": "a9a13f119653a832262f8f148a20ff8cc0d4034f",
+  "cases": [
+    {
+      "id": "mvp_text_roundtrip",
+      "status": "implemented",
+      "surface": "server+tui",
+      "size": "small",
+      "prompt": "Summarize the workspace status in one sentence.",
+      "verifier": {
+        "type": "contains_all",
+        "values": [
+          "MVP response",
+          "Summarize the workspace status in one sentence."
+        ]
+      },
+      "latency_budget_ms": 1500
+    },
+    {
+      "id": "medium_agents_layering",
+      "status": "planned",
+      "surface": "server",
+      "size": "medium",
+      "prompt": "Load global and workspace .agents config, report the winning agent, selected skills, and every overridden key as structured JSON.",
+      "verifier": {
+        "type": "json_fields",
+        "fields": [
+          "winning_agent_id",
+          "selected_skills",
+          "overridden_keys"
+        ]
+      },
+      "latency_budget_ms": 4000
+    },
+    {
+      "id": "medium_agent_plan_execution",
+      "status": "planned",
+      "surface": "server+tui",
+      "size": "medium",
+      "prompt": "Given a multi-step engineering request, produce the execution plan, chosen tools, and final answer in a stable JSON envelope.",
+      "verifier": {
+        "type": "json_fields",
+        "fields": [
+          "plan",
+          "tools",
+          "final_answer"
+        ]
+      },
+      "latency_budget_ms": 5000
+    },
+    {
+      "id": "medium_tool_reasoning",
+      "status": "planned",
+      "surface": "server",
+      "size": "medium",
+      "prompt": "Inspect a fixture workspace, identify the required config fix, and return the patch summary and target file paths as JSON.",
+      "verifier": {
+        "type": "json_fields",
+        "fields": [
+          "diagnosis",
+          "target_files",
+          "patch_summary"
+        ]
+      },
+      "latency_budget_ms": 6000
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+export PATH="${HOME}/.cargo/bin:${PATH}"
+
+mode="${1:-full}"
+root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+run() {
+  echo "+ $*"
+  "$@"
+}
+
+require_tool() {
+  local tool="$1"
+
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "$tool is required for this verify mode. Run ./scripts/install-dev-tools" >&2
+    exit 1
+  fi
+}
+
+if [[ -z "${LLVM_COV:-}" ]] && command -v xcrun >/dev/null 2>&1; then
+  export LLVM_COV
+  LLVM_COV="$(xcrun --find llvm-cov 2>/dev/null || true)"
+fi
+
+if [[ -z "${LLVM_PROFDATA:-}" ]] && command -v xcrun >/dev/null 2>&1; then
+  export LLVM_PROFDATA
+  LLVM_PROFDATA="$(xcrun --find llvm-profdata 2>/dev/null || true)"
+fi
+
+run cargo fmt --all --check
+run cargo clippy --workspace --all-targets -- -D warnings
+
+if [[ "$mode" == "--fast" ]]; then
+  run cargo test --workspace
+else
+  require_tool cargo-nextest
+  require_tool cargo-llvm-cov
+  run cargo nextest run --workspace
+fi
+
+if [[ -f "$root_dir/apps/opentui-desktop/package.json" ]]; then
+  if [[ ! -d "$root_dir/apps/opentui-desktop/node_modules" ]]; then
+    (
+      cd "$root_dir/apps/opentui-desktop"
+      run bun install --frozen-lockfile
+    )
+  fi
+
+  (
+    cd "$root_dir/apps/opentui-desktop"
+    run bun run typecheck
+  )
+fi
+
+if [[ "$mode" == "--fast" ]]; then
+  exit 0
+fi
+
+mkdir -p "$root_dir/target/llvm-cov"
+
+run cargo llvm-cov clean --workspace
+run cargo llvm-cov \
+  --workspace \
+  --all-features \
+  --ignore-filename-regex 'crates/.*/src/main.rs' \
+  --fail-under-lines 100 \
+  --fail-under-regions 100 \
+  --lcov \
+  --output-path target/llvm-cov/lcov.info

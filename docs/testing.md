@@ -1,0 +1,59 @@
+# Testing Strategy
+
+## Verification Gate
+
+The canonical repo gate is `./scripts/verify`.
+
+- `./scripts/verify --fast`: local iteration path
+- `./scripts/verify`: full gate with coverage enforcement
+
+The full gate runs:
+
+1. `cargo fmt --all --check`
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo nextest run --workspace`
+4. `bun run typecheck` in `apps/opentui-desktop`
+5. `cargo llvm-cov` with 100% line and region thresholds
+
+## Coverage Policy
+
+- Library crates target 100% line coverage.
+- Library crates target 100% region coverage.
+- Public server routes must have contract tests.
+- Coverage exclusions are limited to `crates/*/src/main.rs` bootstrap files.
+- Any new exclusion needs to be documented in the same slice that introduces it.
+
+## TDD Rules
+
+- Start from a failing test, fixture, or parity ledger gap whenever practical.
+- Red, green, refactor within one slice. Do not leave partial green states behind.
+- Tests should describe behavior, not implementation details.
+
+## Test Layers
+
+- Unit tests: pure state transitions, config parsing, and domain logic
+- Contract tests: HTTP, SSE, serialization, and provider adapter boundaries
+- Integration tests: multi-crate behavior and persistence boundaries
+- E2E tests: server plus UI or agent-loop flows with real verifiers
+- Performance evals: medium-sized prompts with deterministic checks and latency budgets
+
+## Performance Eval Rules
+
+- Performance is measured on verified outputs, not raw token speed.
+- Agent-loop work must update the eval manifest in `fixtures/evals/agent-loop/`.
+- Model backends should be swappable so the same eval set can run on Codex auth or OpenRouter.
+
+## Tooling Setup
+
+Install the Rust verification tools with:
+
+```bash
+./scripts/install-dev-tools
+```
+
+Install OpenTUI dependencies with:
+
+```bash
+cd apps/opentui-desktop
+bun install
+```
