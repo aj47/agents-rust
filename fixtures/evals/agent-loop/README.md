@@ -7,9 +7,12 @@ Rules:
 - keep prompts realistic, not toy prompts
 - use deterministic verifiers
 - require explicit `backend` values on `implemented` cases
+- require explicit `tool_adapters` on `implemented` cases that depend on adapter orchestration
 - keep implemented deterministic backends limited to:
   - `deterministic_fake_provider`
   - `deterministic_plan_json_provider`
   - `deterministic_retry_fallback_provider`
+- keep deterministic tool adapters limited to:
+  - `workspace_patch_analyzer`
 - prefer exact or structured checks over fuzzy grading for core regressions
 - update the parity ledger when a new eval unlocks a capability

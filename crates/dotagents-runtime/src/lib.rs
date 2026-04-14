@@ -1,7 +1,9 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const BACKEND_DETERMINISTIC_FAKE_PROVIDER: &str = "deterministic_fake_provider";
@@ -10,6 +12,7 @@ pub const BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER: &str =
     "deterministic_retry_fallback_provider";
 pub const BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER: &str =
     "deterministic_tool_reasoning_json_provider";
+pub const TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER: &str = "workspace_patch_analyzer";
 const BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER: &str =
     "deterministic_transient_primary_provider";
 
@@ -26,6 +29,8 @@ pub struct EvalCase {
     pub status: EvalCaseStatus,
     #[serde(default)]
     pub backend: Option<String>,
+    #[serde(default)]
+    pub tool_adapters: Vec<String>,
     pub surface: String,
     pub size: String,
     pub prompt: String,
@@ -78,6 +83,62 @@ impl<T: PromptProvider> FalliblePromptProvider for T {
     }
 }
 
+pub trait ToolAdapter: Send + Sync {
+    fn execute(&self, prompt: &str) -> Result<Value>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolAdapterInvocation {
+    pub adapter_id: String,
+    pub output: Value,
+}
+
+#[derive(Clone, Default)]
+pub struct ToolAdapterRegistry {
+    adapters: HashMap<String, Arc<dyn ToolAdapter>>,
+}
+
+impl ToolAdapterRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_deterministic_defaults() -> Self {
+        let mut registry = Self::new();
+        registry.register(
+            TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER,
+            Arc::new(DeterministicWorkspacePatchAnalyzerToolAdapter),
+        );
+        registry
+    }
+
+    pub fn register(&mut self, adapter_id: impl Into<String>, adapter: Arc<dyn ToolAdapter>) {
+        self.adapters.insert(adapter_id.into(), adapter);
+    }
+
+    pub fn execute_required(
+        &self,
+        prompt: &str,
+        adapter_ids: &[String],
+    ) -> Result<Vec<ToolAdapterInvocation>> {
+        let mut reports = Vec::with_capacity(adapter_ids.len());
+        for adapter_id in adapter_ids {
+            let adapter = self
+                .adapters
+                .get(adapter_id)
+                .ok_or_else(|| anyhow!("required tool adapter `{adapter_id}` is not registered"))?;
+            let output = adapter
+                .execute(prompt)
+                .with_context(|| format!("tool adapter `{adapter_id}` failed"))?;
+            reports.push(ToolAdapterInvocation {
+                adapter_id: adapter_id.clone(),
+                output,
+            });
+        }
+        Ok(reports)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub max_attempts: usize,
@@ -99,6 +160,16 @@ pub struct PromptExecutionResult {
     pub backend_used: String,
     pub attempts: usize,
     pub fallback_used: bool,
+}
+
+pub struct RetryFallbackWithToolAdaptersRequest<'a> {
+    pub prompt: &'a str,
+    pub primary_backend: &'a str,
+    pub primary_provider: &'a dyn FalliblePromptProvider,
+    pub fallback_backend: &'a str,
+    pub fallback_provider: &'a dyn FalliblePromptProvider,
+    pub retry_policy: &'a RetryPolicy,
+    pub required_tool_adapters: &'a [String],
 }
 
 pub fn execute_with_retry_and_fallback(
@@ -187,12 +258,74 @@ impl PromptProvider for DeterministicToolReasoningJsonProvider {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct DeterministicWorkspacePatchAnalyzerToolAdapter;
+
+impl ToolAdapter for DeterministicWorkspacePatchAnalyzerToolAdapter {
+    fn execute(&self, prompt: &str) -> Result<Value> {
+        Ok(json!({
+            "summary": format!("deterministic workspace patch analysis for prompt: {prompt}"),
+            "target_files": ["./.agents/agents.md", "./.agents/skills/tooling.md"],
+            "suggested_patch": "apply deterministic config and tooling alignment"
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct DeterministicAlwaysFailProvider;
 
 impl FalliblePromptProvider for DeterministicAlwaysFailProvider {
     fn complete(&self, _prompt: &str) -> Result<String> {
         Err(anyhow!("deterministic primary provider failed"))
     }
+}
+
+fn attach_tool_adapter_reports(
+    output: String,
+    reports: &[ToolAdapterInvocation],
+) -> Result<String> {
+    if reports.is_empty() {
+        return Ok(output);
+    }
+
+    let mut payload = serde_json::from_str::<Value>(&output)
+        .context("tool-adapter orchestration requires JSON object output")?;
+
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("tool-adapter orchestration requires JSON object output"))?;
+
+    let reports_json = reports
+        .iter()
+        .map(|report| {
+            json!({
+                "adapter_id": report.adapter_id,
+                "output": report.output
+            })
+        })
+        .collect();
+    object.insert(
+        "tool_adapter_reports".to_string(),
+        Value::Array(reports_json),
+    );
+    Ok(payload.to_string())
+}
+
+pub fn execute_with_retry_fallback_and_tool_adapters(
+    request: RetryFallbackWithToolAdaptersRequest<'_>,
+    registry: &ToolAdapterRegistry,
+) -> Result<PromptExecutionResult> {
+    let mut execution = execute_with_retry_and_fallback(
+        request.prompt,
+        request.primary_backend,
+        request.primary_provider,
+        request.fallback_backend,
+        request.fallback_provider,
+        request.retry_policy,
+    )?;
+
+    let reports = registry.execute_required(request.prompt, request.required_tool_adapters)?;
+    execution.output = attach_tool_adapter_reports(execution.output, &reports)?;
+    Ok(execution)
 }
 
 pub struct AgentLoopRuntime<P> {
@@ -224,13 +357,18 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
             }),
             Some(BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER) => {
                 let policy = RetryPolicy { max_attempts: 2 };
-                execute_with_retry_and_fallback(
-                    &case.prompt,
-                    BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER,
-                    &DeterministicAlwaysFailProvider,
-                    BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
-                    &DeterministicToolReasoningJsonProvider,
-                    &policy,
+                let tool_registry = ToolAdapterRegistry::with_deterministic_defaults();
+                execute_with_retry_fallback_and_tool_adapters(
+                    RetryFallbackWithToolAdaptersRequest {
+                        prompt: &case.prompt,
+                        primary_backend: BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER,
+                        primary_provider: &DeterministicAlwaysFailProvider,
+                        fallback_backend: BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+                        fallback_provider: &DeterministicToolReasoningJsonProvider,
+                        retry_policy: &policy,
+                        required_tool_adapters: &case.tool_adapters,
+                    },
+                    &tool_registry,
                 )
             }
             Some(backend) => Err(anyhow!(
@@ -332,12 +470,17 @@ mod tests {
             mvp_case.backend.as_deref(),
             Some("deterministic_fake_provider")
         );
+        assert!(mvp_case.tool_adapters.is_empty());
 
         let medium_case = find_case_by_id(&manifest, "medium_tool_reasoning")
             .expect("medium_tool_reasoning case should exist");
         assert_eq!(
             medium_case.backend.as_deref(),
             Some(BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER)
+        );
+        assert_eq!(
+            medium_case.tool_adapters,
+            vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()]
         );
         assert_eq!(medium_case.status, EvalCaseStatus::Implemented);
 
@@ -347,6 +490,7 @@ mod tests {
             medium_plan_case.backend.as_deref(),
             Some("deterministic_plan_json_provider")
         );
+        assert!(medium_plan_case.tool_adapters.is_empty());
         assert_eq!(medium_plan_case.status, EvalCaseStatus::Implemented);
     }
 
@@ -522,6 +666,24 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct JsonArrayFallbackProvider;
+
+    impl FalliblePromptProvider for JsonArrayFallbackProvider {
+        fn complete(&self, _prompt: &str) -> Result<String> {
+            Ok("[]".to_string())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct FailingToolAdapter;
+
+    impl ToolAdapter for FailingToolAdapter {
+        fn execute(&self, _prompt: &str) -> Result<Value> {
+            Err(anyhow!("deterministic tool adapter failure"))
+        }
+    }
+
     #[test]
     fn retry_policy_rejects_zero_attempts() {
         let error = RetryPolicy::new(0).expect_err("zero-attempt policy should fail");
@@ -593,6 +755,181 @@ mod tests {
     }
 
     #[test]
+    fn tool_adapter_registry_rejects_unknown_required_adapter() {
+        let registry = ToolAdapterRegistry::new();
+        let required = vec!["missing_adapter".to_string()];
+        let error = registry
+            .execute_required("inspect workspace", &required)
+            .expect_err("unknown adapter should fail");
+        assert!(error.to_string().contains("required tool adapter"));
+    }
+
+    #[test]
+    fn tool_adapter_registry_surfaces_adapter_execution_failures() {
+        let mut registry = ToolAdapterRegistry::new();
+        registry.register("failing_adapter", Arc::new(FailingToolAdapter));
+        let required = vec!["failing_adapter".to_string()];
+        let error = registry
+            .execute_required("inspect workspace", &required)
+            .expect_err("failing adapter should return error");
+        assert!(error
+            .to_string()
+            .contains("tool adapter `failing_adapter` failed"));
+    }
+
+    #[test]
+    fn retry_fallback_with_tool_adapters_attaches_adapter_reports() {
+        let policy = RetryPolicy::new(2).expect("policy should build");
+        let registry = ToolAdapterRegistry::with_deterministic_defaults();
+        let required = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
+        let result = execute_with_retry_fallback_and_tool_adapters(
+            RetryFallbackWithToolAdaptersRequest {
+                prompt: "inspect workspace",
+                primary_backend: "primary_backend",
+                primary_provider: &AlwaysFailingProvider,
+                fallback_backend: BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+                fallback_provider: &DeterministicToolReasoningJsonProvider,
+                retry_policy: &policy,
+                required_tool_adapters: &required,
+            },
+            &registry,
+        )
+        .expect("fallback with adapters should succeed");
+
+        let payload: Value =
+            serde_json::from_str(&result.output).expect("result output should be valid json");
+        assert!(payload.get("tool_adapter_reports").is_some());
+        let reports = payload
+            .get("tool_adapter_reports")
+            .expect("reports field should exist")
+            .as_array()
+            .expect("reports should be an array");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0]["adapter_id"],
+            Value::String(TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string())
+        );
+    }
+
+    #[test]
+    fn retry_fallback_with_tool_adapters_rejects_non_json_output() {
+        let policy = RetryPolicy::new(1).expect("policy should build");
+        let registry = ToolAdapterRegistry::with_deterministic_defaults();
+        let required = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
+        let error = execute_with_retry_fallback_and_tool_adapters(
+            RetryFallbackWithToolAdaptersRequest {
+                prompt: "inspect workspace",
+                primary_backend: "primary_backend",
+                primary_provider: &AlwaysFailingProvider,
+                fallback_backend: "fallback_backend",
+                fallback_provider: &DeterministicFallbackProvider,
+                retry_policy: &policy,
+                required_tool_adapters: &required,
+            },
+            &registry,
+        )
+        .expect_err("non-json fallback output should fail when adapters are required");
+        assert!(error
+            .to_string()
+            .contains("tool-adapter orchestration requires JSON object output"));
+    }
+
+    #[test]
+    fn retry_fallback_with_tool_adapters_rejects_non_object_json_output() {
+        let policy = RetryPolicy::new(1).expect("policy should build");
+        let registry = ToolAdapterRegistry::with_deterministic_defaults();
+        let required = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
+        let error = execute_with_retry_fallback_and_tool_adapters(
+            RetryFallbackWithToolAdaptersRequest {
+                prompt: "inspect workspace",
+                primary_backend: "primary_backend",
+                primary_provider: &AlwaysFailingProvider,
+                fallback_backend: "fallback_backend",
+                fallback_provider: &JsonArrayFallbackProvider,
+                retry_policy: &policy,
+                required_tool_adapters: &required,
+            },
+            &registry,
+        )
+        .expect_err("array json fallback output should fail when adapters are required");
+        assert!(error
+            .to_string()
+            .contains("tool-adapter orchestration requires JSON object output"));
+    }
+
+    #[test]
+    fn retry_fallback_with_tool_adapters_allows_empty_required_list() {
+        let policy = RetryPolicy::new(2).expect("policy should build");
+        let registry = ToolAdapterRegistry::with_deterministic_defaults();
+        let required: Vec<String> = Vec::new();
+        let result = execute_with_retry_fallback_and_tool_adapters(
+            RetryFallbackWithToolAdaptersRequest {
+                prompt: "inspect workspace",
+                primary_backend: "primary_backend",
+                primary_provider: &AlwaysFailingProvider,
+                fallback_backend: BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+                fallback_provider: &DeterministicToolReasoningJsonProvider,
+                retry_policy: &policy,
+                required_tool_adapters: &required,
+            },
+            &registry,
+        )
+        .expect("empty required adapter list should succeed");
+
+        let payload: Value =
+            serde_json::from_str(&result.output).expect("result output should be valid json");
+        assert!(payload.get("tool_adapter_reports").is_none());
+    }
+
+    #[test]
+    fn retry_fallback_with_tool_adapters_propagates_retry_failure() {
+        let policy = RetryPolicy::new(2).expect("policy should build");
+        let registry = ToolAdapterRegistry::with_deterministic_defaults();
+        let required: Vec<String> = Vec::new();
+        let error = execute_with_retry_fallback_and_tool_adapters(
+            RetryFallbackWithToolAdaptersRequest {
+                prompt: "inspect workspace",
+                primary_backend: "primary_backend",
+                primary_provider: &AlwaysFailingProvider,
+                fallback_backend: "fallback_backend",
+                fallback_provider: &AlwaysFailingProvider,
+                retry_policy: &policy,
+                required_tool_adapters: &required,
+            },
+            &registry,
+        )
+        .expect_err("primary and fallback failures should propagate");
+
+        assert!(error
+            .to_string()
+            .contains("primary backend `primary_backend` failed after 2 attempts"));
+    }
+
+    #[test]
+    fn retry_fallback_with_tool_adapters_rejects_missing_required_adapter() {
+        let policy = RetryPolicy::new(1).expect("policy should build");
+        let registry = ToolAdapterRegistry::new();
+        let required = vec!["missing_adapter".to_string()];
+        let error = execute_with_retry_fallback_and_tool_adapters(
+            RetryFallbackWithToolAdaptersRequest {
+                prompt: "inspect workspace",
+                primary_backend: "primary_backend",
+                primary_provider: &AlwaysFailingProvider,
+                fallback_backend: BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+                fallback_provider: &DeterministicToolReasoningJsonProvider,
+                retry_policy: &policy,
+                required_tool_adapters: &required,
+            },
+            &registry,
+        )
+        .expect_err("missing required adapter should fail");
+
+        assert!(error
+            .to_string()
+            .contains("required tool adapter `missing_adapter`"));
+    }
+
+    #[test]
     fn executes_medium_tool_reasoning_case_with_retry_fallback_backend() {
         let manifest = load_manifest();
         let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
@@ -613,6 +950,9 @@ mod tests {
             BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER
         );
         assert_eq!(result.attempts, 3);
+        let output_json: Value = serde_json::from_str(&result.output)
+            .expect("medium tool reasoning output should be valid json");
+        assert!(output_json.get("tool_adapter_reports").is_some());
         assert!(result.within_latency_budget(case));
     }
 }

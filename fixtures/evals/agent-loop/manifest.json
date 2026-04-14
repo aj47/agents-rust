@@ -55,6 +55,9 @@
       "id": "medium_tool_reasoning",
       "status": "implemented",
       "backend": "deterministic_retry_fallback_provider",
+      "tool_adapters": [
+        "workspace_patch_analyzer"
+      ],
       "surface": "server",
       "size": "medium",
       "prompt": "Inspect a fixture workspace, identify the required config fix, and return the patch summary and target file paths as JSON.",
@@ -63,7 +66,8 @@
         "fields": [
           "diagnosis",
           "target_files",
-          "patch_summary"
+          "patch_summary",
+          "tool_adapter_reports"
         ]
       },
       "latency_budget_ms": 6000

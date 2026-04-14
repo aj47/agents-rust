@@ -7,8 +7,11 @@ use axum::{
 };
 use dotagents_core::{AgentTurn, Conversation, Message, SessionStore};
 use dotagents_runtime::{
-    execute_with_retry_and_fallback, DeterministicFakeProvider, RetryPolicy,
-    BACKEND_DETERMINISTIC_FAKE_PROVIDER,
+    execute_with_retry_and_fallback, execute_with_retry_fallback_and_tool_adapters,
+    DeterministicFakeProvider, DeterministicToolReasoningJsonProvider, FalliblePromptProvider,
+    RetryFallbackWithToolAdaptersRequest, RetryPolicy, ToolAdapterRegistry,
+    BACKEND_DETERMINISTIC_FAKE_PROVIDER, BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+    TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,6 +22,8 @@ use tower_http::{
 };
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3777";
+const DEFAULT_PRIMARY_TOOL_BACKEND: &str = "deterministic_transient_primary_provider";
+const DEFAULT_TOOL_PROMPT_TRIGGER: &str = "inspect";
 
 #[derive(Clone)]
 struct AppState {
@@ -87,9 +92,43 @@ fn app_with_prompt_executor(prompt_executor: PromptExecutor) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
+#[derive(Clone, Debug)]
+struct DefaultTransientFailingProvider;
+
+impl FalliblePromptProvider for DefaultTransientFailingProvider {
+    fn complete(&self, _prompt: &str) -> anyhow::Result<String> {
+        Err(anyhow::anyhow!("deterministic primary failure"))
+    }
+}
+
+fn should_use_tool_adapter_runtime_path(prompt: &str) -> bool {
+    prompt
+        .to_ascii_lowercase()
+        .contains(DEFAULT_TOOL_PROMPT_TRIGGER)
+}
+
 fn default_prompt_executor() -> PromptExecutor {
     let retry_policy = RetryPolicy::new(2).expect("default retry policy should be valid");
+    let tool_registry = ToolAdapterRegistry::with_deterministic_defaults();
+    let required_tool_adapters = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
     Arc::new(move |prompt: &str| {
+        if should_use_tool_adapter_runtime_path(prompt) {
+            let result = execute_with_retry_fallback_and_tool_adapters(
+                RetryFallbackWithToolAdaptersRequest {
+                    prompt,
+                    primary_backend: DEFAULT_PRIMARY_TOOL_BACKEND,
+                    primary_provider: &DefaultTransientFailingProvider,
+                    fallback_backend: BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+                    fallback_provider: &DeterministicToolReasoningJsonProvider,
+                    retry_policy: &retry_policy,
+                    required_tool_adapters: &required_tool_adapters,
+                },
+                &tool_registry,
+            )
+            .expect("default tool-adapter runtime prompt execution should not fail");
+            return Ok(result.output);
+        }
+
         let result = execute_with_retry_and_fallback(
             prompt,
             BACKEND_DETERMINISTIC_FAKE_PROVIDER,
@@ -529,6 +568,41 @@ mod tests {
             turn.assistant_message.content,
             "fallback response for `Inspect config and patch it.`"
         );
+    }
+
+    #[tokio::test]
+    async fn default_message_route_uses_tool_adapter_runtime_path_for_inspect_prompts() {
+        let router = app();
+
+        let created = router
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/v1/sessions",
+                json!({ "title": "Default tool adapter integration" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let session: Conversation = read_json(created).await;
+
+        let posted_message = router
+            .oneshot(json_request(
+                Method::POST,
+                &format!("/v1/sessions/{}/messages", session.id),
+                json!({ "content": "Inspect fixture config and suggest patch updates." }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(posted_message.status(), StatusCode::CREATED);
+        let turn: AgentTurn = read_json(posted_message).await;
+
+        let assistant_payload: Value = serde_json::from_str(&turn.assistant_message.content)
+            .expect("inspect prompts should return deterministic JSON output");
+        assert!(assistant_payload.get("diagnosis").is_some());
+        assert!(assistant_payload.get("target_files").is_some());
+        assert!(assistant_payload.get("patch_summary").is_some());
+        assert!(assistant_payload.get("tool_adapter_reports").is_some());
     }
 
     #[tokio::test]
