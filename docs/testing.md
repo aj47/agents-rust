@@ -32,6 +32,7 @@ The full gate runs:
 ## Test Layers
 
 - Unit tests: pure state transitions, config parsing, and domain logic
+- Fixture tests: deterministic global/workspace `.agents` layering expectations under `fixtures/parity/agents-layering/`
 - Contract tests: HTTP, SSE, serialization, and provider adapter boundaries
 - Integration tests: multi-crate behavior and persistence boundaries
 - E2E tests: server plus UI or agent-loop flows with real verifiers

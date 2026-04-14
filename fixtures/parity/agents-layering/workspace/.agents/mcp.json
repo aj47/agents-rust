@@ -1,0 +1,9 @@
+{
+  "mcpMaxIterations": 12,
+  "mcpServers": {
+    "github": {
+      "args": ["workspace"]
+    }
+  },
+  "workspaceOnlyMcp": true
+}

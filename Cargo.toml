@@ -2,6 +2,7 @@
 members = [
   "crates/dotagents-core",
   "crates/dotagents-server",
+  "crates/dotagents-config",
 ]
 resolver = "2"
 

@@ -1,0 +1,7 @@
+{
+  "openaiApiKey": "global-key",
+  "modelPreset": {
+    "id": "global-default",
+    "temperature": 0.2
+  }
+}

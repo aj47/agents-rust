@@ -23,7 +23,7 @@ Status legend:
 | `tui.session_shell` | initial OpenTUI session shell and transcript display | `apps/opentui-desktop` | typecheck + manual smoke | implemented |
 | `tui.text_input` | submit prompt from OpenTUI | `apps/opentui-desktop` | typecheck + manual smoke | implemented |
 | `tui.voice_toggle` | push-to-talk state toggle in OpenTUI | `apps/opentui-desktop` | typecheck + manual smoke | implemented |
-| `config.agents_layering` | layered `.agents` config loading and override semantics | planned crate split | fixture tests against upstream examples | planned |
+| `config.agents_layering` | layered `.agents` config loading and override semantics | `dotagents-config` | fixture tests against upstream examples | implemented |
 | `agent.loop.execution` | prompt to verified result through provider/tool orchestration | planned runtime crates | eval harness + latency budget | planned |
 | `provider.codex_auth` | model execution through Codex auth path | planned provider crate | e2e eval fixture | planned |
 | `provider.openrouter_grok41fast` | model execution through OpenRouter using `grok-4.1-fast` | planned provider crate | e2e eval fixture | planned |
