@@ -11,7 +11,7 @@ use dotagents_runtime::{
     DeterministicAgentsLayeringJsonProvider, DeterministicFakeProvider,
     DeterministicToolReasoningJsonProvider, FalliblePromptProvider,
     RetryFallbackWithToolAdaptersRequest, RetryPolicy, ToolAdapterRegistry,
-    BACKEND_DETERMINISTIC_FAKE_PROVIDER, BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER,
+    BACKEND_DETERMINISTIC_FAKE_PROVIDER, BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER,
     BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER, TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
     TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER,
 };
@@ -119,7 +119,7 @@ fn should_use_agents_layering_runtime_path(prompt: &str) -> bool {
 fn default_prompt_executor() -> PromptExecutor {
     let retry_policy = RetryPolicy::new(2).expect("default retry policy should be valid");
     let inspect_tool_registry = ToolAdapterRegistry::with_deterministic_defaults();
-    let layering_tool_registry = ToolAdapterRegistry::with_deterministic_live_mcp_defaults();
+    let layering_tool_registry = ToolAdapterRegistry::with_deterministic_stdio_session_defaults();
     let inspect_tool_adapters = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
     let layering_tool_adapters = vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()];
     Arc::new(move |prompt: &str| {
@@ -129,7 +129,7 @@ fn default_prompt_executor() -> PromptExecutor {
                     prompt,
                     primary_backend: DEFAULT_PRIMARY_TOOL_BACKEND,
                     primary_provider: &DefaultTransientFailingProvider,
-                    fallback_backend: BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER,
+                    fallback_backend: BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER,
                     fallback_provider: &DeterministicAgentsLayeringJsonProvider,
                     retry_policy: &retry_policy,
                     required_tool_adapters: &layering_tool_adapters,
@@ -675,7 +675,8 @@ mod tests {
             reports[0]["adapter_id"],
             Value::String(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string())
         );
-        assert_eq!(reports[0]["output"]["transport"], "process_stdio");
+        assert_eq!(reports[0]["output"]["transport"], "session_stdio");
+        assert!(reports[0]["output"]["session_request_id"].is_u64());
     }
 
     #[tokio::test]

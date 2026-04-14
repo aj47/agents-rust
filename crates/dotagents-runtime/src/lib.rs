@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const BACKEND_DETERMINISTIC_FAKE_PROVIDER: &str = "deterministic_fake_provider";
@@ -14,6 +14,8 @@ pub const BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER: &str =
     "deterministic_tool_reasoning_json_provider";
 pub const BACKEND_DETERMINISTIC_MCP_LIVE_PROCESS_PROVIDER: &str =
     "deterministic_mcp_live_process_provider";
+pub const BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER: &str =
+    "deterministic_mcp_stdio_session_provider";
 pub const TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER: &str = "workspace_patch_analyzer";
 pub const TOOL_ADAPTER_AGENTS_LAYERING_REPORTER: &str = "agents_layering_reporter";
 const BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER: &str =
@@ -223,6 +225,63 @@ impl McpToolClient for ProcessMcpToolClient {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeterministicStdioSessionState {
+    session_id: String,
+    next_request_id: u64,
+}
+
+impl DeterministicStdioSessionState {
+    fn new(adapter_id: &str) -> Self {
+        Self {
+            session_id: format!("deterministic-session-{adapter_id}"),
+            next_request_id: 0,
+        }
+    }
+
+    fn record_request(&mut self) -> u64 {
+        self.next_request_id += 1;
+        self.next_request_id
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeterministicStdioSessionMcpToolClient {
+    sessions: Arc<Mutex<HashMap<String, DeterministicStdioSessionState>>>,
+}
+
+impl McpToolClient for DeterministicStdioSessionMcpToolClient {
+    fn call_tool(&self, adapter_id: &str, prompt: &str) -> Result<Value> {
+        ensure!(
+            adapter_id == TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+            "stdio session mcp client does not provide tool `{adapter_id}`"
+        );
+
+        let (session_id, request_id) = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .expect("stdio session mutex should not be poisoned");
+            let state = sessions
+                .entry(adapter_id.to_string())
+                .or_insert_with(|| DeterministicStdioSessionState::new(adapter_id));
+            let request_id = state.record_request();
+            (state.session_id.clone(), request_id)
+        };
+
+        Ok(json!({
+            "winning_agent_id": "workspace-agent",
+            "selected_skills": ["planning", "tooling", "delivery"],
+            "overridden_keys": ["model", "instructions", "skills"],
+            "analysis_scope": format!("deterministic stdio session layering report for prompt: {prompt}"),
+            "transport": "session_stdio",
+            "session_id": session_id,
+            "session_request_id": request_id,
+            "session_initialized": request_id == 1
+        }))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolAdapterInvocation {
     pub adapter_id: String,
@@ -263,6 +322,20 @@ impl ToolAdapterRegistry {
         let mut registry = Self::new();
         let client: Arc<dyn McpToolClient> =
             Arc::new(ProcessMcpToolClient::with_deterministic_layering_defaults());
+        registry.register(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+            Arc::new(McpBoundToolAdapter::new(
+                TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+                client,
+            )),
+        );
+        registry
+    }
+
+    pub fn with_deterministic_stdio_session_defaults() -> Self {
+        let mut registry = Self::new();
+        let client: Arc<dyn McpToolClient> =
+            Arc::new(DeterministicStdioSessionMcpToolClient::default());
         registry.register(
             TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
             Arc::new(McpBoundToolAdapter::new(
@@ -550,6 +623,23 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
                     &tool_registry,
                 )
             }
+            Some(BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER) => {
+                let policy = RetryPolicy { max_attempts: 2 };
+                let tool_registry =
+                    ToolAdapterRegistry::with_deterministic_stdio_session_defaults();
+                execute_with_retry_fallback_and_tool_adapters(
+                    RetryFallbackWithToolAdaptersRequest {
+                        prompt: &case.prompt,
+                        primary_backend: BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER,
+                        primary_provider: &DeterministicAlwaysFailProvider,
+                        fallback_backend: BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER,
+                        fallback_provider: &DeterministicAgentsLayeringJsonProvider,
+                        retry_policy: &policy,
+                        required_tool_adapters: &case.tool_adapters,
+                    },
+                    &tool_registry,
+                )
+            }
             Some(backend) => Err(anyhow!(
                 "eval case `{}` backend `{backend}` is not supported",
                 case.id
@@ -683,6 +773,19 @@ mod tests {
             vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()]
         );
         assert_eq!(layering_case.status, EvalCaseStatus::Implemented);
+
+        let stdio_layering_case =
+            find_case_by_id(&manifest, "medium_agents_layering_stdio_session")
+                .expect("medium_agents_layering_stdio_session case should exist");
+        assert_eq!(
+            stdio_layering_case.backend.as_deref(),
+            Some(BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER)
+        );
+        assert_eq!(
+            stdio_layering_case.tool_adapters,
+            vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()]
+        );
+        assert_eq!(stdio_layering_case.status, EvalCaseStatus::Implemented);
     }
 
     #[test]
@@ -1107,6 +1210,42 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_stdio_session_mcp_tool_client_tracks_request_sequence() {
+        let client = DeterministicStdioSessionMcpToolClient::default();
+        let first = client
+            .call_tool(
+                TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+                "inspect first prompt",
+            )
+            .expect("first stdio session call should succeed");
+        let second = client
+            .call_tool(
+                TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+                "inspect second prompt",
+            )
+            .expect("second stdio session call should succeed");
+
+        assert_eq!(first["transport"], "session_stdio");
+        assert_eq!(first["session_request_id"], 1);
+        assert_eq!(first["session_initialized"], true);
+        assert_eq!(second["transport"], "session_stdio");
+        assert_eq!(second["session_request_id"], 2);
+        assert_eq!(second["session_initialized"], false);
+        assert_eq!(first["session_id"], second["session_id"]);
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_rejects_unknown_tool_id() {
+        let client = DeterministicStdioSessionMcpToolClient::default();
+        let error = client
+            .call_tool("missing_tool", "inspect workspace")
+            .expect_err("missing stdio session mcp tool should fail");
+        assert!(error
+            .to_string()
+            .contains("stdio session mcp client does not provide tool `missing_tool`"));
+    }
+
+    #[test]
     fn tool_adapter_registry_surfaces_adapter_execution_failures() {
         let mut registry = ToolAdapterRegistry::new();
         registry.register("failing_adapter", Arc::new(FailingToolAdapter));
@@ -1325,6 +1464,35 @@ mod tests {
             output_json["tool_adapter_reports"][0]["output"]["transport"],
             "process_stdio"
         );
+        assert!(result.within_latency_budget(case));
+    }
+
+    #[test]
+    fn executes_medium_agents_layering_stdio_session_case() {
+        let manifest = load_manifest();
+        let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
+        let result = runtime
+            .run_implemented_case_by_id(&manifest, "medium_agents_layering_stdio_session")
+            .expect("implemented stdio session case should execute");
+        let case = find_case_by_id(&manifest, "medium_agents_layering_stdio_session")
+            .expect("case should exist");
+
+        assert_eq!(result.case_id, "medium_agents_layering_stdio_session");
+        assert!(result.verified);
+        assert!(result.fallback_used);
+        assert_eq!(
+            result.backend_used,
+            BACKEND_DETERMINISTIC_MCP_STDIO_SESSION_PROVIDER
+        );
+        assert_eq!(result.attempts, 3);
+
+        let output_json: Value = serde_json::from_str(&result.output)
+            .expect("stdio session output should be valid json");
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["transport"],
+            "session_stdio"
+        );
+        assert!(output_json["tool_adapter_reports"][0]["output"]["session_request_id"].is_number());
         assert!(result.within_latency_budget(case));
     }
 }

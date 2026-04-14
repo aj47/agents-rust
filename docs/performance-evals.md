@@ -37,7 +37,7 @@ Each case should define:
 
 - `id`
 - `status`
-- `backend` (`implemented` cases require an explicit backend; current deterministic backends are `deterministic_fake_provider`, `deterministic_plan_json_provider`, `deterministic_retry_fallback_provider`, and `deterministic_mcp_live_process_provider`)
+- `backend` (`implemented` cases require an explicit backend; current deterministic backends are `deterministic_fake_provider`, `deterministic_plan_json_provider`, `deterministic_retry_fallback_provider`, `deterministic_mcp_live_process_provider`, and `deterministic_mcp_stdio_session_provider`)
 - `tool_adapters` (required when an implemented case depends on tool-adapter orchestration)
 - `surface`
 - `size`
@@ -53,10 +53,11 @@ Implemented evals currently execute through deterministic runtime backends in `d
 2. `medium_agent_plan_execution` via `deterministic_plan_json_provider`
 3. `medium_tool_reasoning` via `deterministic_retry_fallback_provider` + `workspace_patch_analyzer`
 4. `medium_agents_layering` via `deterministic_mcp_live_process_provider` + `agents_layering_reporter`
+5. `medium_agents_layering_stdio_session` via `deterministic_mcp_stdio_session_provider` + `agents_layering_reporter`
 
 The next medium evals should cover:
 
-1. stateful MCP stdio session protocol and retry policies against live MCP servers (beyond one-shot process fixtures)
+1. stateful MCP stdio session protocol against a real long-lived MCP server process (beyond deterministic in-memory session stubs)
 2. cross-provider replay of medium tool-adapter evals under Codex auth and OpenRouter backends
 
 These evals should be reusable across providers so performance comparisons stay honest.

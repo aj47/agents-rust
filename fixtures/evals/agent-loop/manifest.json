@@ -40,6 +40,27 @@
       "latency_budget_ms": 4000
     },
     {
+      "id": "medium_agents_layering_stdio_session",
+      "status": "implemented",
+      "backend": "deterministic_mcp_stdio_session_provider",
+      "tool_adapters": [
+        "agents_layering_reporter"
+      ],
+      "surface": "server",
+      "size": "medium",
+      "prompt": "Load global and workspace .agents config through a stateful MCP stdio session and report the winning agent, selected skills, and overridden keys as structured JSON.",
+      "verifier": {
+        "type": "json_fields",
+        "fields": [
+          "winning_agent_id",
+          "selected_skills",
+          "overridden_keys",
+          "tool_adapter_reports"
+        ]
+      },
+      "latency_budget_ms": 4500
+    },
+    {
       "id": "medium_agent_plan_execution",
       "status": "implemented",
       "backend": "deterministic_plan_json_provider",
