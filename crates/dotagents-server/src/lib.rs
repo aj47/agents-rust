@@ -662,9 +662,15 @@ mod tests {
 
         let assistant_payload: Value = serde_json::from_str(&turn.assistant_message.content)
             .expect("agents config prompts should return deterministic JSON output");
-        assert!(assistant_payload.get("winning_agent_id").is_some());
-        assert!(assistant_payload.get("selected_skills").is_some());
-        assert!(assistant_payload.get("overridden_keys").is_some());
+        assert_eq!(assistant_payload["winning_agent_id"], "workspace-agent");
+        assert_eq!(
+            assistant_payload["selected_skills"],
+            json!(["planning", "tooling", "delivery"])
+        );
+        assert_eq!(
+            assistant_payload["overridden_keys"],
+            json!(["model", "instructions", "skills"])
+        );
         let reports = assistant_payload
             .get("tool_adapter_reports")
             .expect("tool adapter reports should exist")
@@ -675,8 +681,16 @@ mod tests {
             reports[0]["adapter_id"],
             Value::String(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string())
         );
-        assert_eq!(reports[0]["output"]["transport"], "session_stdio");
-        assert!(reports[0]["output"]["session_request_id"].is_u64());
+        assert_eq!(
+            reports[0]["output"]["transport"],
+            "process_stdio_jsonrpc_session"
+        );
+        assert_eq!(
+            reports[0]["output"]["session_id"],
+            "deterministic-session-agents-layering-reporter"
+        );
+        assert_eq!(reports[0]["output"]["session_request_id"], 1);
+        assert_eq!(reports[0]["output"]["session_initialized"], true);
     }
 
     #[tokio::test]

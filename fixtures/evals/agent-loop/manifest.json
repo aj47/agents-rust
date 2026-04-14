@@ -50,12 +50,13 @@
       "size": "medium",
       "prompt": "Load global and workspace .agents config through a stateful MCP stdio session and report the winning agent, selected skills, and overridden keys as structured JSON.",
       "verifier": {
-        "type": "json_fields",
-        "fields": [
-          "winning_agent_id",
-          "selected_skills",
-          "overridden_keys",
-          "tool_adapter_reports"
+        "type": "contains_all",
+        "values": [
+          "\"winning_agent_id\":\"workspace-agent\"",
+          "\"transport\":\"process_stdio_jsonrpc_session\"",
+          "\"session_id\":\"deterministic-session-agents-layering-reporter\"",
+          "\"session_request_id\":1",
+          "\"session_initialized\":true"
         ]
       },
       "latency_budget_ms": 4500

@@ -2,7 +2,9 @@ use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -25,6 +27,31 @@ const MCP_TOOL_ENV_PROMPT: &str = "DOTAGENTS_MCP_TOOL_PROMPT";
 const DETERMINISTIC_PROCESS_LAYERING_COMMAND: &str = r#"cat <<'JSON'
 {"winning_agent_id":"workspace-agent","selected_skills":["planning","tooling","delivery"],"overridden_keys":["model","instructions","skills"],"analysis_scope":"deterministic live process mcp layering report","transport":"process_stdio"}
 JSON"#;
+const STDIO_SESSION_PROCESS_TRANSPORT: &str = "process_stdio_jsonrpc_session";
+const DETERMINISTIC_STDIO_SESSION_LAYERING_COMMAND: &str = r#"session_id="deterministic-session-agents-layering-reporter"
+initialized=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  method=$(printf '%s\n' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  if [ -z "$id" ]; then
+    printf '{"jsonrpc":"2.0","id":0,"error":{"code":-32600,"message":"missing id"}}\n'
+    continue
+  fi
+  if [ "$method" = "initialize" ]; then
+    initialized=1
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"session_id":"%s","initialized":true}}\n' "$id" "$session_id"
+    continue
+  fi
+  if [ "$method" = "tools/call" ]; then
+    if [ "$initialized" -eq 0 ]; then
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"session not initialized"}}\n' "$id"
+      continue
+    fi
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"winning_agent_id":"workspace-agent","selected_skills":["planning","tooling","delivery"],"overridden_keys":["model","instructions","skills"],"analysis_scope":"deterministic stdio-session live jsonrpc process report","transport":"process_stdio_jsonrpc_session","session_id":"%s","session_request_id":%s}}\n' "$id" "$session_id" "$id"
+    continue
+  fi
+  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id"
+done"#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct EvalManifest {
@@ -226,59 +253,263 @@ impl McpToolClient for ProcessMcpToolClient {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DeterministicStdioSessionState {
-    session_id: String,
-    next_request_id: u64,
+pub struct StdioSessionMcpToolCommand {
+    pub program: String,
+    pub args: Vec<String>,
 }
 
-impl DeterministicStdioSessionState {
-    fn new(adapter_id: &str) -> Self {
+impl StdioSessionMcpToolCommand {
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
         Self {
-            session_id: format!("deterministic-session-{adapter_id}"),
-            next_request_id: 0,
+            program: program.into(),
+            args,
         }
     }
+}
 
-    fn record_request(&mut self) -> u64 {
+struct StdioSessionProcessState {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_request_id: u64,
+    initialized: bool,
+    session_id: String,
+}
+
+impl StdioSessionProcessState {
+    fn spawn(command: &StdioSessionMcpToolCommand, adapter_id: &str) -> Result<Self> {
+        let mut child = Command::new(&command.program)
+            .args(&command.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .expect("stdio session process should expose piped stdin");
+        let stdout = child
+            .stdout
+            .take()
+            .expect("stdio session process should expose piped stdout");
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_request_id: 0,
+            initialized: false,
+            session_id: format!("deterministic-session-{adapter_id}"),
+        })
+    }
+
+    fn next_tool_request_id(&mut self) -> u64 {
         self.next_request_id += 1;
         self.next_request_id
     }
 }
 
-#[derive(Clone, Debug, Default)]
+impl Drop for StdioSessionProcessState {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone)]
 pub struct DeterministicStdioSessionMcpToolClient {
-    sessions: Arc<Mutex<HashMap<String, DeterministicStdioSessionState>>>,
+    commands: HashMap<String, StdioSessionMcpToolCommand>,
+    sessions: Arc<Mutex<HashMap<String, StdioSessionProcessState>>>,
+}
+
+impl Default for DeterministicStdioSessionMcpToolClient {
+    fn default() -> Self {
+        Self::with_deterministic_layering_defaults()
+    }
+}
+
+impl DeterministicStdioSessionMcpToolClient {
+    pub fn new(commands: HashMap<String, StdioSessionMcpToolCommand>) -> Self {
+        Self {
+            commands,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_deterministic_layering_defaults() -> Self {
+        let mut commands = HashMap::new();
+        commands.insert(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string(),
+            StdioSessionMcpToolCommand::new(
+                "sh",
+                vec![
+                    "-c".to_string(),
+                    DETERMINISTIC_STDIO_SESSION_LAYERING_COMMAND.to_string(),
+                ],
+            ),
+        );
+        Self::new(commands)
+    }
+}
+
+fn send_stdio_session_jsonrpc_request(
+    state: &mut StdioSessionProcessState,
+    adapter_id: &str,
+    phase: &str,
+    request: &Value,
+) -> Result<Value> {
+    let mut request_line = request.to_string();
+    request_line.push('\n');
+
+    let _ = state.stdin.write_all(request_line.as_bytes());
+
+    let mut response_line = String::new();
+    let bytes_read = state
+        .stdout
+        .read_line(&mut response_line)
+        .unwrap_or_default();
+    ensure!(
+        bytes_read > 0,
+        "stdio session mcp tool `{adapter_id}` closed stdout during {phase}"
+    );
+
+    Ok(serde_json::from_str(response_line.trim())?)
+}
+
+fn parse_stdio_session_jsonrpc_result(
+    response: Value,
+    adapter_id: &str,
+    phase: &str,
+    expected_request_id: u64,
+) -> Result<serde_json::Map<String, Value>> {
+    let response_object = response.as_object().ok_or_else(|| {
+        anyhow!("stdio session mcp tool `{adapter_id}` returned non-object payload during {phase}")
+    })?;
+
+    if let Some(error_payload) = response_object.get("error") {
+        return Err(anyhow!(
+            "stdio session mcp tool `{adapter_id}` returned json-rpc error during {phase}: {error_payload}"
+        ));
+    }
+
+    let response_id = response_object
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            anyhow!(
+                "stdio session mcp tool `{adapter_id}` response id missing or not numeric during {phase}"
+            )
+        })?;
+    ensure!(
+        response_id == expected_request_id,
+        "stdio session mcp tool `{adapter_id}` response id {response_id} did not match request id {expected_request_id} during {phase}"
+    );
+
+    let result = response_object.get("result").ok_or_else(|| {
+        anyhow!("stdio session mcp tool `{adapter_id}` response missing result during {phase}")
+    })?;
+    let result_object = result.as_object().ok_or_else(|| {
+        anyhow!(
+            "stdio session mcp tool `{adapter_id}` result payload must be a JSON object during {phase}"
+        )
+    })?;
+    Ok(result_object.clone())
 }
 
 impl McpToolClient for DeterministicStdioSessionMcpToolClient {
     fn call_tool(&self, adapter_id: &str, prompt: &str) -> Result<Value> {
-        ensure!(
-            adapter_id == TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
-            "stdio session mcp client does not provide tool `{adapter_id}`"
+        let command = self.commands.get(adapter_id).ok_or_else(|| {
+            anyhow!("stdio session mcp client does not provide tool `{adapter_id}`")
+        })?;
+
+        let mut sessions = self
+            .sessions
+            .lock()
+            .expect("stdio session mutex should not be poisoned");
+        if !sessions.contains_key(adapter_id) {
+            let state = StdioSessionProcessState::spawn(command, adapter_id)?;
+            sessions.insert(adapter_id.to_string(), state);
+        }
+
+        let state = sessions
+            .get_mut(adapter_id)
+            .expect("stdio session state should exist after initialization");
+
+        let mut session_initialized = false;
+        if !state.initialized {
+            let initialize_request = json!({
+                "jsonrpc": "2.0",
+                "id": 0_u64,
+                "method": "initialize",
+                "params": {
+                    "adapter_id": adapter_id
+                }
+            });
+            let initialize_response = send_stdio_session_jsonrpc_request(
+                state,
+                adapter_id,
+                "initialize",
+                &initialize_request,
+            )?;
+            let initialize_payload = parse_stdio_session_jsonrpc_result(
+                initialize_response,
+                adapter_id,
+                "initialize",
+                0,
+            )?;
+            state.session_id = initialize_payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| state.session_id.clone());
+            state.initialized = true;
+            session_initialized = true;
+        }
+
+        let request_id = state.next_tool_request_id();
+        let tool_call_request = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {
+                "name": adapter_id,
+                "arguments": {
+                    "prompt": prompt
+                }
+            }
+        });
+        let tool_call_response = send_stdio_session_jsonrpc_request(
+            state,
+            adapter_id,
+            "tools/call",
+            &tool_call_request,
+        )?;
+        let mut payload = parse_stdio_session_jsonrpc_result(
+            tool_call_response,
+            adapter_id,
+            "tools/call",
+            request_id,
+        )?;
+        payload.insert(
+            "analysis_scope".to_string(),
+            Value::String(format!(
+                "deterministic stdio-session live jsonrpc process report for prompt: {prompt}"
+            )),
         );
-
-        let (session_id, request_id) = {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .expect("stdio session mutex should not be poisoned");
-            let state = sessions
-                .entry(adapter_id.to_string())
-                .or_insert_with(|| DeterministicStdioSessionState::new(adapter_id));
-            let request_id = state.record_request();
-            (state.session_id.clone(), request_id)
-        };
-
-        Ok(json!({
-            "winning_agent_id": "workspace-agent",
-            "selected_skills": ["planning", "tooling", "delivery"],
-            "overridden_keys": ["model", "instructions", "skills"],
-            "analysis_scope": format!("deterministic stdio session layering report for prompt: {prompt}"),
-            "transport": "session_stdio",
-            "session_id": session_id,
-            "session_request_id": request_id,
-            "session_initialized": request_id == 1
-        }))
+        payload.insert(
+            "transport".to_string(),
+            Value::String(STDIO_SESSION_PROCESS_TRANSPORT.to_string()),
+        );
+        payload.insert(
+            "session_id".to_string(),
+            Value::String(state.session_id.clone()),
+        );
+        payload.insert("session_request_id".to_string(), Value::from(request_id));
+        payload.insert(
+            "session_initialized".to_string(),
+            Value::Bool(session_initialized),
+        );
+        Ok(Value::Object(payload))
     }
 }
 
@@ -1225,10 +1456,10 @@ mod tests {
             )
             .expect("second stdio session call should succeed");
 
-        assert_eq!(first["transport"], "session_stdio");
+        assert_eq!(first["transport"], "process_stdio_jsonrpc_session");
         assert_eq!(first["session_request_id"], 1);
         assert_eq!(first["session_initialized"], true);
-        assert_eq!(second["transport"], "session_stdio");
+        assert_eq!(second["transport"], "process_stdio_jsonrpc_session");
         assert_eq!(second["session_request_id"], 2);
         assert_eq!(second["session_initialized"], false);
         assert_eq!(first["session_id"], second["session_id"]);
@@ -1243,6 +1474,186 @@ mod tests {
         assert!(error
             .to_string()
             .contains("stdio session mcp client does not provide tool `missing_tool`"));
+    }
+
+    fn stdio_session_test_client(script: &str) -> DeterministicStdioSessionMcpToolClient {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string(),
+            StdioSessionMcpToolCommand::new("sh", vec!["-c".to_string(), script.to_string()]),
+        );
+        DeterministicStdioSessionMcpToolClient::new(commands)
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_surfaces_launch_failure() {
+        let mut commands = std::collections::HashMap::new();
+        commands.insert(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string(),
+            StdioSessionMcpToolCommand::new("dotagents-command-that-does-not-exist", Vec::new()),
+        );
+        let client = DeterministicStdioSessionMcpToolClient::new(commands);
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("missing stdio session command binary should fail");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_initialize_write_failure() {
+        let client = stdio_session_test_client("exit 0");
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("initialize request write/read should fail when process exits");
+        let message = error.to_string();
+        assert!(!message.is_empty());
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_surfaces_initialize_pipe_write_error() {
+        let client = stdio_session_test_client("exec 0<&-; sleep 0.1");
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("closed stdin should cause initialize write failure");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_initialize_non_object_payload() {
+        let client = stdio_session_test_client("read _; echo '[]'");
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("non-object initialize payload should fail");
+        assert!(error
+            .to_string()
+            .contains("returned non-object payload during initialize"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_initialize_jsonrpc_error() {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"message\":\"boom\"}}'",
+        );
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("initialize json-rpc error payload should fail");
+        assert!(error
+            .to_string()
+            .contains("returned json-rpc error during initialize"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_initialize_missing_id() {
+        let client =
+            stdio_session_test_client("read _; echo '{\"jsonrpc\":\"2.0\",\"result\":{}}'");
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("initialize response without id should fail");
+        assert!(error
+            .to_string()
+            .contains("response id missing or not numeric during initialize"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_initialize_missing_result() {
+        let client = stdio_session_test_client("read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0}'");
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("initialize response without result should fail");
+        assert!(error
+            .to_string()
+            .contains("response missing result during initialize"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_initialize_non_object_result() {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":[]}'",
+        );
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("initialize response with non-object result should fail");
+        assert!(error
+            .to_string()
+            .contains("result payload must be a JSON object during initialize"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_tool_call_send_failure() {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"fixture-session\"}}'; exit 0",
+        );
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("tools/call request write/read should fail when process exits");
+        let message = error.to_string();
+        assert!(!message.is_empty());
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_uses_fallback_session_id_when_initialize_omits_it(
+    ) {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"initialized\":true}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"winning_agent_id\":\"workspace-agent\",\"selected_skills\":[\"planning\"],\"overridden_keys\":[\"model\"]}}'",
+        );
+        let output = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect("missing initialize session_id should fall back to deterministic session id");
+        assert_eq!(
+            output["session_id"],
+            Value::String("deterministic-session-agents_layering_reporter".to_string())
+        );
+        assert_eq!(output["session_request_id"], 1);
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_tool_call_invalid_json() {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"fixture-session\"}}'; read _; echo not-json",
+        );
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("invalid tools/call json response should fail");
+        assert!(error.to_string().contains("expected"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_tool_call_jsonrpc_error() {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"fixture-session\"}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"boom\"}}'",
+        );
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("tools/call json-rpc error payload should fail");
+        assert!(error
+            .to_string()
+            .contains("returned json-rpc error during tools/call"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_tool_call_missing_result() {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"fixture-session\"}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1}'",
+        );
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("tools/call response without result should fail");
+        assert!(error
+            .to_string()
+            .contains("response missing result during tools/call"));
+    }
+
+    #[test]
+    fn deterministic_stdio_session_mcp_tool_client_reports_tool_call_non_object_result() {
+        let client = stdio_session_test_client(
+            "read _; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"session_id\":\"fixture-session\"}}'; read _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]}'",
+        );
+        let error = client
+            .call_tool(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER, "inspect workspace")
+            .expect_err("tools/call response with non-object result should fail");
+        assert!(error
+            .to_string()
+            .contains("result payload must be a JSON object during tools/call"));
     }
 
     #[test]
@@ -1488,11 +1899,31 @@ mod tests {
 
         let output_json: Value = serde_json::from_str(&result.output)
             .expect("stdio session output should be valid json");
+        assert_eq!(output_json["winning_agent_id"], "workspace-agent");
+        assert_eq!(
+            output_json["selected_skills"],
+            json!(["planning", "tooling", "delivery"])
+        );
+        assert_eq!(
+            output_json["overridden_keys"],
+            json!(["model", "instructions", "skills"])
+        );
         assert_eq!(
             output_json["tool_adapter_reports"][0]["output"]["transport"],
-            "session_stdio"
+            "process_stdio_jsonrpc_session"
         );
-        assert!(output_json["tool_adapter_reports"][0]["output"]["session_request_id"].is_number());
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["session_id"],
+            "deterministic-session-agents-layering-reporter"
+        );
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["session_request_id"],
+            1
+        );
+        assert_eq!(
+            output_json["tool_adapter_reports"][0]["output"]["session_initialized"],
+            true
+        );
         assert!(result.within_latency_budget(case));
     }
 }

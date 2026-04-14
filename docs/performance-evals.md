@@ -53,11 +53,11 @@ Implemented evals currently execute through deterministic runtime backends in `d
 2. `medium_agent_plan_execution` via `deterministic_plan_json_provider`
 3. `medium_tool_reasoning` via `deterministic_retry_fallback_provider` + `workspace_patch_analyzer`
 4. `medium_agents_layering` via `deterministic_mcp_live_process_provider` + `agents_layering_reporter`
-5. `medium_agents_layering_stdio_session` via `deterministic_mcp_stdio_session_provider` + `agents_layering_reporter`
+5. `medium_agents_layering_stdio_session` via `deterministic_mcp_stdio_session_provider` + `agents_layering_reporter` over a long-lived fixture JSON-RPC stdio process session
 
 The next medium evals should cover:
 
-1. stateful MCP stdio session protocol against a real long-lived MCP server process (beyond deterministic in-memory session stubs)
+1. stateful MCP stdio session protocol against external non-fixture MCP servers with latency-budget reporting
 2. cross-provider replay of medium tool-adapter evals under Codex auth and OpenRouter backends
 
 These evals should be reusable across providers so performance comparisons stay honest.

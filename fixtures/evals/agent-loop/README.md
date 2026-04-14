@@ -14,6 +14,7 @@ Rules:
   - `deterministic_retry_fallback_provider`
   - `deterministic_mcp_live_process_provider`
   - `deterministic_mcp_stdio_session_provider`
+- `deterministic_mcp_stdio_session_provider` must execute through a long-lived fixture JSON-RPC stdio session process
 - keep deterministic tool adapters limited to:
   - `workspace_patch_analyzer`
   - `agents_layering_reporter`
