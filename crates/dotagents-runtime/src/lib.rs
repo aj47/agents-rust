@@ -12,7 +12,9 @@ pub const BACKEND_DETERMINISTIC_RETRY_FALLBACK_PROVIDER: &str =
     "deterministic_retry_fallback_provider";
 pub const BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER: &str =
     "deterministic_tool_reasoning_json_provider";
+pub const BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER: &str = "deterministic_mcp_layering_provider";
 pub const TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER: &str = "workspace_patch_analyzer";
+pub const TOOL_ADAPTER_AGENTS_LAYERING_REPORTER: &str = "agents_layering_reporter";
 const BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER: &str =
     "deterministic_transient_primary_provider";
 
@@ -87,6 +89,54 @@ pub trait ToolAdapter: Send + Sync {
     fn execute(&self, prompt: &str) -> Result<Value>;
 }
 
+pub trait McpToolClient: Send + Sync {
+    fn call_tool(&self, adapter_id: &str, prompt: &str) -> Result<Value>;
+}
+
+pub struct McpBoundToolAdapter {
+    adapter_id: String,
+    client: Arc<dyn McpToolClient>,
+}
+
+impl McpBoundToolAdapter {
+    pub fn new(adapter_id: impl Into<String>, client: Arc<dyn McpToolClient>) -> Self {
+        Self {
+            adapter_id: adapter_id.into(),
+            client,
+        }
+    }
+}
+
+impl ToolAdapter for McpBoundToolAdapter {
+    fn execute(&self, prompt: &str) -> Result<Value> {
+        self.client.call_tool(&self.adapter_id, prompt)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeterministicFakeMcpToolClient;
+
+impl McpToolClient for DeterministicFakeMcpToolClient {
+    fn call_tool(&self, adapter_id: &str, prompt: &str) -> Result<Value> {
+        match adapter_id {
+            TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER => Ok(json!({
+                "summary": format!("deterministic workspace patch analysis for prompt: {prompt}"),
+                "target_files": ["./.agents/agents.md", "./.agents/skills/tooling.md"],
+                "suggested_patch": "apply deterministic config and tooling alignment"
+            })),
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER => Ok(json!({
+                "winning_agent_id": "workspace-agent",
+                "selected_skills": ["planning", "tooling", "delivery"],
+                "overridden_keys": ["model", "instructions", "skills"],
+                "analysis_scope": format!("deterministic MCP layering report for prompt: {prompt}")
+            })),
+            _ => Err(anyhow!(
+                "deterministic fake mcp client does not provide tool `{adapter_id}`"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolAdapterInvocation {
     pub adapter_id: String,
@@ -105,9 +155,20 @@ impl ToolAdapterRegistry {
 
     pub fn with_deterministic_defaults() -> Self {
         let mut registry = Self::new();
+        let client: Arc<dyn McpToolClient> = Arc::new(DeterministicFakeMcpToolClient);
         registry.register(
             TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER,
-            Arc::new(DeterministicWorkspacePatchAnalyzerToolAdapter),
+            Arc::new(McpBoundToolAdapter::new(
+                TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER,
+                Arc::clone(&client),
+            )),
+        );
+        registry.register(
+            TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+            Arc::new(McpBoundToolAdapter::new(
+                TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
+                client,
+            )),
         );
         registry
     }
@@ -258,15 +319,17 @@ impl PromptProvider for DeterministicToolReasoningJsonProvider {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DeterministicWorkspacePatchAnalyzerToolAdapter;
+pub struct DeterministicAgentsLayeringJsonProvider;
 
-impl ToolAdapter for DeterministicWorkspacePatchAnalyzerToolAdapter {
-    fn execute(&self, prompt: &str) -> Result<Value> {
-        Ok(json!({
-            "summary": format!("deterministic workspace patch analysis for prompt: {prompt}"),
-            "target_files": ["./.agents/agents.md", "./.agents/skills/tooling.md"],
-            "suggested_patch": "apply deterministic config and tooling alignment"
-        }))
+impl PromptProvider for DeterministicAgentsLayeringJsonProvider {
+    fn complete(&self, prompt: &str) -> String {
+        json!({
+            "winning_agent_id": "workspace-agent",
+            "selected_skills": ["planning", "tooling", "delivery"],
+            "overridden_keys": ["model", "instructions", "skills"],
+            "final_answer": format!("Deterministic layered config report for: {prompt}"),
+        })
+        .to_string()
     }
 }
 
@@ -365,6 +428,22 @@ impl<P: PromptProvider> AgentLoopRuntime<P> {
                         primary_provider: &DeterministicAlwaysFailProvider,
                         fallback_backend: BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
                         fallback_provider: &DeterministicToolReasoningJsonProvider,
+                        retry_policy: &policy,
+                        required_tool_adapters: &case.tool_adapters,
+                    },
+                    &tool_registry,
+                )
+            }
+            Some(BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER) => {
+                let policy = RetryPolicy { max_attempts: 2 };
+                let tool_registry = ToolAdapterRegistry::with_deterministic_defaults();
+                execute_with_retry_fallback_and_tool_adapters(
+                    RetryFallbackWithToolAdaptersRequest {
+                        prompt: &case.prompt,
+                        primary_backend: BACKEND_DETERMINISTIC_TRANSIENT_PRIMARY_PROVIDER,
+                        primary_provider: &DeterministicAlwaysFailProvider,
+                        fallback_backend: BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER,
+                        fallback_provider: &DeterministicAgentsLayeringJsonProvider,
                         retry_policy: &policy,
                         required_tool_adapters: &case.tool_adapters,
                     },
@@ -492,6 +571,18 @@ mod tests {
         );
         assert!(medium_plan_case.tool_adapters.is_empty());
         assert_eq!(medium_plan_case.status, EvalCaseStatus::Implemented);
+
+        let layering_case = find_case_by_id(&manifest, "medium_agents_layering")
+            .expect("medium_agents_layering case should exist");
+        assert_eq!(
+            layering_case.backend.as_deref(),
+            Some(BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER)
+        );
+        assert_eq!(
+            layering_case.tool_adapters,
+            vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()]
+        );
+        assert_eq!(layering_case.status, EvalCaseStatus::Implemented);
     }
 
     #[test]
@@ -551,10 +642,21 @@ mod tests {
 
     #[test]
     fn planned_case_is_rejected() {
-        let manifest = load_manifest();
+        let mut manifest = load_manifest();
+        let case_id = manifest
+            .cases
+            .first()
+            .expect("manifest should contain cases")
+            .id
+            .clone();
+        manifest
+            .cases
+            .first_mut()
+            .expect("manifest should contain cases")
+            .status = EvalCaseStatus::Planned;
         let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
         let error = runtime
-            .run_implemented_case_by_id(&manifest, "medium_agents_layering")
+            .run_implemented_case_by_id(&manifest, &case_id)
             .expect_err("planned case should not execute");
 
         assert!(error.to_string().contains("is not implemented"));
@@ -765,6 +867,18 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_mcp_bound_adapter_rejects_unknown_tool_id() {
+        let client: Arc<dyn McpToolClient> = Arc::new(DeterministicFakeMcpToolClient);
+        let adapter = McpBoundToolAdapter::new("missing_tool", client);
+        let error = adapter
+            .execute("inspect workspace")
+            .expect_err("missing deterministic fake mcp tool should fail");
+        assert!(error
+            .to_string()
+            .contains("deterministic fake mcp client does not provide tool `missing_tool`"));
+    }
+
+    #[test]
     fn tool_adapter_registry_surfaces_adapter_execution_failures() {
         let mut registry = ToolAdapterRegistry::new();
         registry.register("failing_adapter", Arc::new(FailingToolAdapter));
@@ -952,6 +1066,32 @@ mod tests {
         assert_eq!(result.attempts, 3);
         let output_json: Value = serde_json::from_str(&result.output)
             .expect("medium tool reasoning output should be valid json");
+        assert!(output_json.get("tool_adapter_reports").is_some());
+        assert!(result.within_latency_budget(case));
+    }
+
+    #[test]
+    fn executes_medium_agents_layering_case_with_mcp_bound_tool_adapter() {
+        let manifest = load_manifest();
+        let runtime = AgentLoopRuntime::new(DeterministicFakeProvider);
+        let result = runtime
+            .run_implemented_case_by_id(&manifest, "medium_agents_layering")
+            .expect("implemented medium_agents_layering should execute");
+        let case = find_case_by_id(&manifest, "medium_agents_layering").expect("case should exist");
+
+        assert_eq!(result.case_id, "medium_agents_layering");
+        assert!(result.verified);
+        assert!(result.fallback_used);
+        assert_eq!(
+            result.backend_used,
+            BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER
+        );
+        assert_eq!(result.attempts, 3);
+        let output_json: Value = serde_json::from_str(&result.output)
+            .expect("medium agents layering output should be valid json");
+        assert!(output_json.get("winning_agent_id").is_some());
+        assert!(output_json.get("selected_skills").is_some());
+        assert!(output_json.get("overridden_keys").is_some());
         assert!(output_json.get("tool_adapter_reports").is_some());
         assert!(result.within_latency_budget(case));
     }

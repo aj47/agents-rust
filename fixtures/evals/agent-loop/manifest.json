@@ -20,7 +20,11 @@
     },
     {
       "id": "medium_agents_layering",
-      "status": "planned",
+      "status": "implemented",
+      "backend": "deterministic_mcp_layering_provider",
+      "tool_adapters": [
+        "agents_layering_reporter"
+      ],
       "surface": "server",
       "size": "medium",
       "prompt": "Load global and workspace .agents config, report the winning agent, selected skills, and every overridden key as structured JSON.",
@@ -29,7 +33,8 @@
         "fields": [
           "winning_agent_id",
           "selected_skills",
-          "overridden_keys"
+          "overridden_keys",
+          "tool_adapter_reports"
         ]
       },
       "latency_budget_ms": 4000

@@ -12,7 +12,9 @@ Rules:
   - `deterministic_fake_provider`
   - `deterministic_plan_json_provider`
   - `deterministic_retry_fallback_provider`
+  - `deterministic_mcp_layering_provider`
 - keep deterministic tool adapters limited to:
   - `workspace_patch_analyzer`
+  - `agents_layering_reporter`
 - prefer exact or structured checks over fuzzy grading for core regressions
 - update the parity ledger when a new eval unlocks a capability

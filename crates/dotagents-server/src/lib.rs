@@ -8,9 +8,11 @@ use axum::{
 use dotagents_core::{AgentTurn, Conversation, Message, SessionStore};
 use dotagents_runtime::{
     execute_with_retry_and_fallback, execute_with_retry_fallback_and_tool_adapters,
-    DeterministicFakeProvider, DeterministicToolReasoningJsonProvider, FalliblePromptProvider,
+    DeterministicAgentsLayeringJsonProvider, DeterministicFakeProvider,
+    DeterministicToolReasoningJsonProvider, FalliblePromptProvider,
     RetryFallbackWithToolAdaptersRequest, RetryPolicy, ToolAdapterRegistry,
-    BACKEND_DETERMINISTIC_FAKE_PROVIDER, BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
+    BACKEND_DETERMINISTIC_FAKE_PROVIDER, BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER,
+    BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER, TOOL_ADAPTER_AGENTS_LAYERING_REPORTER,
     TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER,
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,7 @@ use tower_http::{
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3777";
 const DEFAULT_PRIMARY_TOOL_BACKEND: &str = "deterministic_transient_primary_provider";
 const DEFAULT_TOOL_PROMPT_TRIGGER: &str = "inspect";
+const DEFAULT_LAYERING_PROMPT_TRIGGER: &str = ".agents config";
 
 #[derive(Clone)]
 struct AppState {
@@ -107,11 +110,35 @@ fn should_use_tool_adapter_runtime_path(prompt: &str) -> bool {
         .contains(DEFAULT_TOOL_PROMPT_TRIGGER)
 }
 
+fn should_use_agents_layering_runtime_path(prompt: &str) -> bool {
+    prompt
+        .to_ascii_lowercase()
+        .contains(DEFAULT_LAYERING_PROMPT_TRIGGER)
+}
+
 fn default_prompt_executor() -> PromptExecutor {
     let retry_policy = RetryPolicy::new(2).expect("default retry policy should be valid");
     let tool_registry = ToolAdapterRegistry::with_deterministic_defaults();
-    let required_tool_adapters = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
+    let inspect_tool_adapters = vec![TOOL_ADAPTER_WORKSPACE_PATCH_ANALYZER.to_string()];
+    let layering_tool_adapters = vec![TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string()];
     Arc::new(move |prompt: &str| {
+        if should_use_agents_layering_runtime_path(prompt) {
+            let result = execute_with_retry_fallback_and_tool_adapters(
+                RetryFallbackWithToolAdaptersRequest {
+                    prompt,
+                    primary_backend: DEFAULT_PRIMARY_TOOL_BACKEND,
+                    primary_provider: &DefaultTransientFailingProvider,
+                    fallback_backend: BACKEND_DETERMINISTIC_MCP_LAYERING_PROVIDER,
+                    fallback_provider: &DeterministicAgentsLayeringJsonProvider,
+                    retry_policy: &retry_policy,
+                    required_tool_adapters: &layering_tool_adapters,
+                },
+                &tool_registry,
+            )
+            .expect("default layering runtime prompt execution should not fail");
+            return Ok(result.output);
+        }
+
         if should_use_tool_adapter_runtime_path(prompt) {
             let result = execute_with_retry_fallback_and_tool_adapters(
                 RetryFallbackWithToolAdaptersRequest {
@@ -121,7 +148,7 @@ fn default_prompt_executor() -> PromptExecutor {
                     fallback_backend: BACKEND_DETERMINISTIC_TOOL_REASONING_JSON_PROVIDER,
                     fallback_provider: &DeterministicToolReasoningJsonProvider,
                     retry_policy: &retry_policy,
-                    required_tool_adapters: &required_tool_adapters,
+                    required_tool_adapters: &inspect_tool_adapters,
                 },
                 &tool_registry,
             )
@@ -603,6 +630,50 @@ mod tests {
         assert!(assistant_payload.get("target_files").is_some());
         assert!(assistant_payload.get("patch_summary").is_some());
         assert!(assistant_payload.get("tool_adapter_reports").is_some());
+    }
+
+    #[tokio::test]
+    async fn default_message_route_uses_layering_runtime_path_for_agents_config_prompts() {
+        let router = app();
+
+        let created = router
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/v1/sessions",
+                json!({ "title": "Layering runtime integration" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let session: Conversation = read_json(created).await;
+
+        let posted_message = router
+            .oneshot(json_request(
+                Method::POST,
+                &format!("/v1/sessions/{}/messages", session.id),
+                json!({ "content": "Load global and workspace .agents config, report the winning agent, selected skills, and every overridden key as structured JSON." }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(posted_message.status(), StatusCode::CREATED);
+        let turn: AgentTurn = read_json(posted_message).await;
+
+        let assistant_payload: Value = serde_json::from_str(&turn.assistant_message.content)
+            .expect("agents config prompts should return deterministic JSON output");
+        assert!(assistant_payload.get("winning_agent_id").is_some());
+        assert!(assistant_payload.get("selected_skills").is_some());
+        assert!(assistant_payload.get("overridden_keys").is_some());
+        let reports = assistant_payload
+            .get("tool_adapter_reports")
+            .expect("tool adapter reports should exist")
+            .as_array()
+            .expect("tool adapter reports should be an array");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0]["adapter_id"],
+            Value::String(TOOL_ADAPTER_AGENTS_LAYERING_REPORTER.to_string())
+        );
     }
 
     #[tokio::test]
